@@ -26,7 +26,7 @@ Maps are saved in `mods\IMZMapEditor\Maps\`. Maps in `Maps\Autoload\` load every
 | W A S D, Q / E (or Space / Ctrl), mouse | fly the camera; Shift faster, Alt slower |
 | H | hide / show the menu; arrows, Enter, Backspace work the menu; Enter on a number row (position, rotation…) lets you type the value, or +n to add |
 | Left click or F | place what you're holding / select what the crosshair is on (Shift adds to the selection) |
-| Left click (hold) | on something selected: drag it onto whatever the crosshair is on (ground, roofs, ramps); a quick click still just selects |
+| Left click (hold) | on something selected: drag it; it stands on whatever the crosshair is on (ground, roofs, ramps, other props). A quick click still just selects |
 | Right click (hold) | drag the selection along the ground |
 | I J K L, U / O | move the selection forward / left / back / right, down / up (relative to the camera) |
 | Z / X | turn |
@@ -70,7 +70,7 @@ Crosshair colours: white nothing, blue a world object, yellow one of yours, gree
 - Frozen / physics, collision, visible, invincible per item.
 - Copy tools: line, circle and grid of the selected item.
 - Hide the game's own objects (saved with the map).
-- Select the game's own props, parked vehicles and peds to make them part of your map: move, turn or delete them like your own (undo gives them back).
+- Select the game's own props, vehicles (anyone inside but a player gets out) and peds to make them part of your map: move, turn or delete them like your own (undo gives them back).
 - Undo (200 steps), autosave, load on start (kept apart from the map you edit, and can be unloaded), coordinate export.
 
 ## Building

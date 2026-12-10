@@ -882,15 +882,15 @@ void padTick(double now, float dt) {
 }
 
 // Dragging: hold the left button (or A) after clicking something selected, or hold the right button. A click stays a
-// click: the drag starts only after the button has been held a moment, and the item moves only when the crosshair
-// does. The selection goes onto whatever the crosshair is on (ground, a roof, a ramp, another prop), keeping where
-// it was grabbed (no jump) and its height above the surface. Where the crosshair hits nothing, it slides level.
+// click: the drag starts only after the button has been held a moment. The first selected item stands with its
+// bottom on whatever the crosshair is on (ground, a roof, a ramp, another prop); the rest keep their places around
+// it. It glides there from where it was grabbed instead of jumping. While dragged, the items have no collision, so
+// the crosshair ray goes through them. With Surface snap off, or where the crosshair hits nothing, they slide level.
 bool g_grab = false;      // the left button / A went down on something selected
 bool g_grabPad = false;   // ... and it was A
-double g_grabAt = 0;
-int g_dragFrame = 0;      // frames since the drag started (the first frame's ray still hits the item itself)
-float g_dragZ = 0;
-std::vector<float> g_dragLift;  // each item's height above the surface under it at the start (NAN: none found)
+double g_grabAt = 0, g_dragStart = 0;
+Vector3 g_dragFrom;       // the first item's offset from the crosshair point at the start (glides to nothing)
+bool g_dragFromSet = false;
 bool planePoint(float z, Vector3* out) {
     const Vector3 o = camPos(), d = camDir();
     if (std::fabs(d.z) < 1e-4f) return false;
@@ -899,76 +899,62 @@ bool planePoint(float z, Vector3* out) {
     *out = vec(o.x + d.x * t, o.y + d.y * t, z);
     return true;
 }
-// Where the crosshair points for dragging: the surface it hits (not one of the dragged items), else the level plane.
-bool dragPoint(Vector3* out, bool* onSurface) {
+void dragEnd() {
+    if (!g_dragging) return;
+    g_dragging = false;
+    for (uint32_t id : g_sel)
+        if (Item* it = item(id))
+            if (game::exists(it->e)) ENTITY::SET_ENTITY_COLLISION(it->e, it->collision ? TRUE : FALSE, TRUE, FALSE);
+}
+// Where the first item should be this frame (its own position, not its bottom).
+bool dragTarget(const Item& a, Vector3* out) {
     const Item* hitItem = itemOf(g_hitEnt);
     const bool selfHit = hitItem && std::find(g_sel.begin(), g_sel.end(), hitItem->id) != g_sel.end();
-    if (g_hitOk && !selfHit) { *out = g_hit; *onSurface = true; return true; }
-    *onSurface = false;
-    return planePoint(g_dragZ, out);
-}
-// The surface under a point (roofs count), probing from a little above `fromZ`.
-bool surfaceZ(Vector3 at, float fromZ, float* z) {
-    at.z = fromZ;
-    return game::groundZ(at, z);  // probes from 2 m above
+    if (g_surfaceSnap && g_hitOk && !selfHit) {
+        Vector3 mn, mx;
+        *out = g_hit;
+        out->z = modelBox(a.key, &mn, &mx) ? g_hit.z - mn.z : g_hit.z;  // its bottom on the surface
+        return true;
+    }
+    if (!planePoint(a.pos.z, out)) return false;
+    return true;
 }
 void dragTick(double now) {
-    if (g_sel.empty() || g_pv.on) { g_dragging = false; g_grab = false; return; }
+    if (g_sel.empty() || g_pv.on) { dragEnd(); g_grab = false; return; }
     const bool held = g_grab && (g_grabPad ? ui::padDown(ui::P_A) : ui::mouseDown(0));
     if (!held) g_grab = false;
     const bool want = ui::mouseDown(1) || (held && now - g_grabAt > (g_grabPad ? 0.25 : 0.20));
-    if (!want) { g_dragging = false; return; }
+    if (!want) { dragEnd(); return; }
     Item* a = item(g_sel[0]);
-    if (!a) { g_dragging = false; return; }
-    if (!g_dragging) {  // start: the next frame's ray looks through the item
+    if (!a) { dragEnd(); return; }
+    if (!g_dragging) {
         g_dragging = true;
-        g_dragFrame = 0;
-        return;
-    }
-    if (++g_dragFrame == 1) {
-        g_dragZ = a->pos.z;
-        Vector3 g;
-        bool surf = false;
-        if (!dragPoint(&g, &surf)) g = a->pos;
+        g_dragStart = now;
+        g_dragFromSet = false;
         g_dragOffsets.clear();
-        g_dragLift.clear();
         for (uint32_t id : g_sel) {
             Item* it = item(id);
-            g_dragOffsets.push_back(it ? vec(it->pos.x - g.x, it->pos.y - g.y, 0) : vec(0, 0, 0));
-            float gz = 0.f;
-            g_dragLift.push_back(it && surfaceZ(it->pos, it->pos.z, &gz) ? it->pos.z - gz : NAN);
+            g_dragOffsets.push_back(it ? vec(it->pos.x - a->pos.x, it->pos.y - a->pos.y, it->pos.z - a->pos.z) : vec(0, 0, 0));
+            if (it && game::exists(it->e)) ENTITY::SET_ENTITY_COLLISION(it->e, FALSE, FALSE, FALSE);
         }
-        return;
+        return;  // this frame's ray still hit the item; the next one looks through it
     }
     Vector3 p;
-    bool onSurface = false;
-    if (!dragPoint(&p, &onSurface) || g_dragOffsets.empty()) return;
-    // the first item lands on the grid; the rest keep their places around it
-    const float dx = snapGrid(p.x + g_dragOffsets[0].x) - a->pos.x, dy = snapGrid(p.y + g_dragOffsets[0].y) - a->pos.y;
-    bool moved = std::fabs(dx) > 0.001f || std::fabs(dy) > 0.001f;
-    std::vector<Vector3> to;
+    if (!dragTarget(*a, &p)) return;
+    if (!g_dragFromSet) {  // where it was grabbed, against where the crosshair is: glide that away
+        g_dragFromSet = true;
+        g_dragFrom = vec(a->pos.x - p.x, a->pos.y - p.y, a->pos.z - p.z);
+    }
+    const float k = std::max(0.f, 1.f - float(now - g_dragStart) / 0.35f);
+    Vector3 np = vec(snapGrid(p.x + g_dragFrom.x * k), snapGrid(p.y + g_dragFrom.y * k), p.z + g_dragFrom.z * k);
+    if (game::dist(np, a->pos) < 0.001f) return;
+    beginMod(now);
     for (size_t i = 0; i < g_sel.size() && i < g_dragOffsets.size(); ++i) {
         Item* it = item(g_sel[i]);
-        if (!it) { to.push_back(vec(0, 0, 0)); continue; }
-        Vector3 np = vec(it->pos.x + dx, it->pos.y + dy, it->pos.z);
-        if (g_surfaceSnap && std::isfinite(g_dragLift[i])) {
-            // from the crosshair's surface (a roof) or, in the open, from where the item is
-            float gz = 0.f;
-            if (surfaceZ(np, onSurface ? p.z + 0.5f : it->pos.z, &gz)) np.z = gz + g_dragLift[i];
-            else if (onSurface) np.z = p.z + g_dragLift[i];
-        }
-        if (std::fabs(np.z - it->pos.z) > 0.001f) moved = true;
-        to.push_back(np);
-    }
-    if (!moved) return;
-    beginMod(now);
-    for (size_t i = 0; i < to.size(); ++i) {
-        Item* it = item(g_sel[i]);
         if (!it) continue;
-        it->pos = to[i];
+        it->pos = vec(np.x + g_dragOffsets[i].x, np.y + g_dragOffsets[i].y, np.z + g_dragOffsets[i].z);
         if (game::exists(it->e)) ENTITY::SET_ENTITY_COORDS(it->e, it->pos, FALSE, FALSE, FALSE, FALSE, -1.0f);
     }
-    g_dragZ = a->pos.z;  // the level plane goes up and down with it
 }
 
 std::string modelLabel(uint64_t key) {
@@ -986,8 +972,17 @@ uint32_t takeOver(const Entity& w) {
         if (yes(uint32_t(PED::IS_PED_A_PLAYER(w)))) { util::notify("that's a player"); return 0; }
         kind = PED;
     } else if (yes(uint32_t(ENTITY::IS_ENTITY_A_VEHICLE(w)))) {
-        const Entity driver = VEHICLE::GET_PED_IN_VEHICLE_SEAT(w, -1);
-        if (game::exists(driver)) { util::notify("someone is driving it"); return 0; }
+        // people in it: players stop it; anyone else is put out (the driver first)
+        std::vector<Entity> out;
+        const int seats = std::max(0, std::min(15, VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(w)));
+        for (int s = -1; s < seats; ++s) {
+            const Entity ped = VEHICLE::GET_PED_IN_VEHICLE_SEAT(w, s);
+            if (!game::exists(ped)) continue;
+            if (ped == game::me() || yes(uint32_t(PED::IS_PED_A_PLAYER(ped)))) { util::notify("a player is in it"); return 0; }
+            out.push_back(ped);
+        }
+        for (const Entity& ped : out) TASK::CLEAR_PED_TASKS_IMMEDIATELY(ped, FALSE, FALSE);  // out of the seat at once
+        if (!out.empty()) util::log("took a vehicle with %zu people in it: they got out", out.size());
         kind = VEHICLE;
     }
     Item it;
@@ -1667,7 +1662,7 @@ void setOn(bool on) {
         else util::notify("on: WASD fly, mouse look, H menu, %s leaves", kKeyNames[size_t(g_keyIdx)].c_str());
     } else {
         endPreview();
-        g_dragging = false;
+        dragEnd();  // collision back on
         ui::mouseHook(false);
         stopCam();
         if (p.valid()) {
