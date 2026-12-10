@@ -24,7 +24,7 @@ Maps are saved in `mods\IMZMapEditor\Maps\`. Maps in `Maps\Autoload\` load every
 |---|---|
 | F1 | open / close the editor (Settings > Editor Key changes it) |
 | W A S D, Q / E (or Space / Ctrl), mouse | fly the camera; Shift faster, Alt slower |
-| H | hide / show the menu; arrows, Enter, Backspace work the menu |
+| H | hide / show the menu; arrows, Enter, Backspace work the menu; Enter on a number row (position, rotation…) lets you type the value, or +n to add |
 | Left click or F | place what you're holding / select what the crosshair is on (Shift adds to the selection) |
 | Right click (hold) | drag the selection along the ground |
 | I J K L, U / O | move the selection forward / left / back / right, down / up (relative to the camera) |
@@ -49,7 +49,7 @@ Crosshair colours: white nothing, blue a world object, yellow one of yours, gree
 | L3 | fast flying on or off |
 | View | show or hide the menu |
 | D-pad, A, B | menu: choose, select, back |
-| A | place, or select what you look at (hold to drag it); works the menu while the menu is shown |
+| A | place, or select what you look at (hold to drag it). With the menu shown, A works the menu after you use the d-pad and the world after you move a stick |
 | LB / RB | turn |
 | D-pad (menu hidden) | raise / lower and slide, or tilt in rotate mode |
 | R3 | switch move / rotate mode |

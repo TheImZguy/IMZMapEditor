@@ -139,6 +139,7 @@ bool menuVisible();
 void setMenuVisible(bool on);
 void textInput(const std::string& prompt, const std::string& initial, std::function<void(const std::string&)> done);
 bool textInputActive();
+bool padMenuFocus();             // controller: A / B work the menu (after the d-pad), not the world (after the sticks)
 void tickMenu();                 // input + drawing of the menu (only while the editor is on)
 }  // namespace ui
 

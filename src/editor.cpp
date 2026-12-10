@@ -1293,6 +1293,8 @@ void drawHud() {
         std::string h = g_pv.on ? "A place   LB/RB turn   R3 tilt mode (d-pad tilts)   B back to the list"
                                 : "A select (hold: drag)   LB/RB turn   D-pad up/down raise, left/right slide   R3 move/rotate   Y copy   "
                                   "X delete   Start undo";
+        if (ui::menuVisible()) h = ui::padMenuFocus() ? "MENU: d-pad choose  A select  B back   (move a stick: A works the world)"
+                                                      : "WORLD: " + h + "   (d-pad: back to the menu)";
         h += "   |   L stick fly  R stick look  RT/LT up/down  L3 fast  View menu  LB+R3 leave";
         const float w = ui::textWidth(h, 0.0130f) + ui::PX(24);
         ui::rect(0.5f - w * 0.5f, 0.955f, w, ui::PY(24), 0x0B0F14C8);

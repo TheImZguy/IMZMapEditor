@@ -206,6 +206,9 @@ void pollPad(bool focus) {
     if (any || g_lx != 0.f || g_ly != 0.f || g_rx != 0.f || g_ry != 0.f || g_lt > 0.f || g_rt > 0.f) g_usingPad = true;
 }
 
+// Controller focus: after the d-pad, A and B work the menu; after the sticks or triggers (flying, looking), they work
+// the world, with the menu still shown (its highlight dims). Keyboard and mouse don't use this.
+bool g_padMenu = true;
 constexpr float kX = 0.018f, kY = 0.10f, kW = 0.25f, kRowH = 0.030f, kTS = 0.0165f;
 constexpr int kRows = 15;
 }  // namespace
@@ -395,6 +398,7 @@ void textInput(const std::string& prompt, const std::string& initial, std::funct
     g_text.done = std::move(done);
 }
 bool textInputActive() { return g_text.active; }
+bool padMenuFocus() { return g_padMenu; }
 
 namespace {
 char charFor(int vk, bool shift) {
@@ -445,6 +449,27 @@ void textInputFrame() {
     text("Enter: OK   Esc: cancel", x + w - PX(14), y + PY(12), 0.013f, kDim, 2);
 }
 
+// Enter on a number row: type the value. "+2" / "+-2" adds to it instead.
+void typeNumber(const Row& r) {
+    const bool isInt = r.type == Type::Int;
+    const std::string now = isInt ? util::fmt("%d", *r.i) : util::fmt("%.3f", *r.f);
+    float* f = r.f;
+    int* i = r.i;
+    const float fmin = r.fmin, fmax = r.fmax;
+    const int imin = r.imin, imax = r.imax;
+    auto fn = r.fn;
+    textInput(r.label + " (now " + now + "): type a number, or +n to add", "", [=](const std::string& s) {
+        if (s.empty()) return;
+        const bool rel = s[0] == '+';
+        const char* b = s.c_str() + (rel ? 1 : 0);
+        char* e = nullptr;
+        const double v = strtod(b, &e);
+        if (e == b || !std::isfinite(v)) return util::notify("not a number: %s", s.c_str());
+        if (isInt) *i = std::max(imin, std::min(imax, int(std::lround(rel ? *i + v : v))));
+        else *f = std::max(fmin, std::min(fmax, float(rel ? *f + v : v)));
+        if (fn) fn();
+    });
+}
 std::string valueText(const Row& r) {
     switch (r.type) {
     case Type::Toggle: return *r.b ? "ON" : "OFF";
@@ -491,7 +516,11 @@ void tickMenu() {
     }
     if (g_stack.empty()) home();
     if (keyPressed('H')) { g_visible = !g_visible; consume('H'); }
-    if (padPressed(P_BACK)) { g_visible = !g_visible; padConsume(P_BACK); }
+    if (padPressed(P_BACK)) { g_visible = !g_visible; padConsume(P_BACK); if (g_visible) g_padMenu = true; }
+    if (padPressed(P_UP) || padPressed(P_DOWN) || padPressed(P_LEFT) || padPressed(P_RIGHT)) g_padMenu = true;
+    if (std::fabs(padLX()) > 0.35f || std::fabs(padLY()) > 0.35f || std::fabs(padRX()) > 0.35f || std::fabs(padRY()) > 0.35f ||
+        padLT() > 0.3f || padRT() > 0.3f)
+        g_padMenu = false;
     if (!g_visible) return;
 
     Page& p = get(current());
@@ -502,11 +531,13 @@ void tickMenu() {
         Row& r = p.rows[size_t(p.sel)];
         if (keyPressed(VK_LEFT) || padRepeat(P_LEFT)) { adjust(r, -1); consume(VK_LEFT); padConsume(P_LEFT); }
         if (keyPressed(VK_RIGHT) || padRepeat(P_RIGHT)) { adjust(r, 1); consume(VK_RIGHT); padConsume(P_RIGHT); }
-        if (keyPressed(VK_RETURN) || padPressed(P_A)) {
+        const bool enter = keyPressed(VK_RETURN), padA = g_padMenu && padPressed(P_A);
+        if (enter || padA) {
             consume(VK_RETURN);
             padConsume(P_A);
             Row copy = r;  // the callback may rebuild the page
-            if (copy.type == Type::Action && copy.fn) copy.fn();
+            if (enter && (copy.type == Type::Float || copy.type == Type::Int)) typeNumber(copy);
+            else if (copy.type == Type::Action && copy.fn) copy.fn();
             else if (copy.type == Type::Link) {
                 if (copy.fn) copy.fn();
                 push(copy.target);
@@ -514,7 +545,7 @@ void tickMenu() {
         }
     }
     if (keyPressed(VK_BACK)) { consume(VK_BACK); pop(); }
-    if (padPressed(P_B)) {  // pad: back, and at the top hide the menu
+    if (g_padMenu && padPressed(P_B)) {  // pad: back, and at the top hide the menu
         padConsume(P_B);
         if (g_stack.size() > 1) pop();
         else g_visible = false;
@@ -537,8 +568,9 @@ void tickMenu() {
         const int idx = q.scroll + i;
         const Row& r = q.rows[size_t(idx)];
         const bool on = idx == q.sel;
-        rect(kX, y, kW, kRowH, on ? 0x1EC8B4E6 : kPanel);
-        const uint32_t tc = on ? 0x061014FF : (r.type == Type::Info ? kDim : kText);
+        const bool dimSel = on && g_usingPad && !g_padMenu;  // the pad is on the world: the menu doesn't take A
+        rect(kX, y, kW, kRowH, dimSel ? 0x1EC8B44C : on ? 0x1EC8B4E6 : kPanel);
+        const uint32_t tc = on && !dimSel ? 0x061014FF : (r.type == Type::Info ? kDim : kText);
         std::string v = valueText(r);
         float maxLabel = kW - PX(28) - (v.empty() ? 0.f : textWidth(v, kTS) + PX(10));
         std::string label = r.label;
@@ -560,7 +592,10 @@ void tickMenu() {
     }
     // description
     if (count) {
-        const std::string& d = q.rows[size_t(q.sel)].desc;
+        const Row& sr = q.rows[size_t(q.sel)];
+        std::string d = sr.desc;
+        if (g_usingPad && !g_padMenu) d = "A and B work the world now. D-pad: back to the menu.";
+        else if (!g_usingPad && (sr.type == Type::Float || sr.type == Type::Int)) d += (d.empty() ? "" : " ") + std::string("Enter: type a value.");
         if (!d.empty()) {
             // wrap to the panel width
             std::vector<std::string> lines;
