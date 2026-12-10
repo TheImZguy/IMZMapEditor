@@ -1,0 +1,11 @@
+build/
+*.obj
+*.exp
+*.lib
+!sdk/vicehook/lib/ViceHook.lib
+*.tmp
+dist/
+*.v1
+*.v2
+*.new
+__pycache__/
