@@ -26,6 +26,7 @@ Maps are saved in `mods\IMZMapEditor\Maps\`. Maps in `Maps\Autoload\` load every
 | W A S D, Q / E (or Space / Ctrl), mouse | fly the camera; Shift faster, Alt slower |
 | H | hide / show the menu; arrows, Enter, Backspace work the menu; Enter on a number row (position, rotation…) lets you type the value, or +n to add |
 | Left click or F | place what you're holding / select what the crosshair is on (Shift adds to the selection) |
+| Left click (hold) | on something selected: drag it with the crosshair, along the ground (a quick click still just selects) |
 | Right click (hold) | drag the selection along the ground |
 | I J K L, U / O | move the selection forward / left / back / right, down / up (relative to the camera) |
 | Z / X | turn |

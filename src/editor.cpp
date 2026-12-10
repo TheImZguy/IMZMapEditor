@@ -86,8 +86,6 @@ bool g_livePreview = true;
 int g_autosaveMin = 5;
 float g_mouseSens = 1.0f;
 bool g_padFast = false;      // L3: fast flying on the controller
-bool g_aWorld = false;       // A went down for the world (not the menu): holding it drags the selection
-double g_aDownAt = 0;
 bool g_invertY = false;
 bool g_camDegrees = false;   // camera rotations: radians in GTA VI (settings.ini: camera_degrees=1 to change)
 int g_entUnits = 0;          // entity rotations: 0 unknown (radians assumed), 1 degrees, 2 radians
@@ -883,32 +881,59 @@ void padTick(double now, float dt) {
     }
 }
 
+// Dragging: hold the left button (or A) after clicking something selected, or hold the right button. A click stays a
+// click: the drag starts only after the button has been held a moment, and the item moves only when the crosshair
+// does. The selection slides on a level plane at its height, relative to where it was grabbed (no jump), and with
+// Surface snap on it follows the ground, keeping its height above it.
+bool g_grab = false;      // the left button / A went down on something selected
+bool g_grabPad = false;   // ... and it was A
+double g_grabAt = 0;
+float g_dragZ = 0;
+std::vector<float> g_dragLift;  // each item's height above the ground at the start (NAN: no ground found)
+bool planePoint(float z, Vector3* out) {
+    const Vector3 o = camPos(), d = camDir();
+    if (std::fabs(d.z) < 1e-4f) return false;
+    const float t = (z - o.z) / d.z;
+    if (t < 0.f || t > 300.f) return false;
+    *out = vec(o.x + d.x * t, o.y + d.y * t, z);
+    return true;
+}
 void dragTick(double now) {
-    if (g_sel.empty() || g_pv.on) { g_dragging = false; return; }
-    const bool padDrag = g_aWorld && ui::padDown(ui::P_A) && now - g_aDownAt > 0.25;
-    const bool want = ui::mouseDown(1) || padDrag;
-    if (want && !g_dragging) {
+    if (g_sel.empty() || g_pv.on) { g_dragging = false; g_grab = false; return; }
+    const bool held = g_grab && (g_grabPad ? ui::padDown(ui::P_A) : ui::mouseDown(0));
+    if (!held) g_grab = false;
+    const bool want = ui::mouseDown(1) || (held && now - g_grabAt > (g_grabPad ? 0.25 : 0.20));
+    if (!want) { g_dragging = false; return; }
+    Item* a = item(g_sel[0]);
+    if (!a) { g_dragging = false; return; }
+    if (!g_dragging) {
         g_dragging = true;
+        g_dragZ = a->pos.z;
+        Vector3 g;
+        if (!planePoint(g_dragZ, &g)) g = a->pos;
         g_dragOffsets.clear();
-        Item* a = item(g_sel[0]);
-        if (!a) { g_dragging = false; return; }
-        const Vector3 ap = a->pos;
+        g_dragLift.clear();
         for (uint32_t id : g_sel) {
             Item* it = item(id);
-            g_dragOffsets.push_back(it ? vec(it->pos.x - ap.x, it->pos.y - ap.y, it->pos.z - ap.z) : vec(0, 0, 0));
+            g_dragOffsets.push_back(it ? vec(it->pos.x - g.x, it->pos.y - g.y, 0) : vec(0, 0, 0));
+            float gz = 0.f;
+            g_dragLift.push_back(it && game::groundZ(it->pos, &gz) ? it->pos.z - gz : NAN);
         }
+        return;
     }
-    if (!want) { g_dragging = false; return; }
-    if (!g_dragging) return;
-    Item* a = item(g_sel[0]);
-    if (!a) return;
-    const Vector3 target = standAt(a->key, g_hit);
-    if (game::dist(target, a->pos) < 0.001f) return;
+    Vector3 p;
+    if (!planePoint(g_dragZ, &p) || g_dragOffsets.empty()) return;
+    // the first item lands on the grid; the rest keep their places around it
+    const float dx = snapGrid(p.x + g_dragOffsets[0].x) - a->pos.x, dy = snapGrid(p.y + g_dragOffsets[0].y) - a->pos.y;
+    if (std::fabs(dx) < 0.001f && std::fabs(dy) < 0.001f) return;
     beginMod(now);
     for (size_t i = 0; i < g_sel.size() && i < g_dragOffsets.size(); ++i) {
         Item* it = item(g_sel[i]);
         if (!it) continue;
-        it->pos = vec(target.x + g_dragOffsets[i].x, target.y + g_dragOffsets[i].y, target.z + g_dragOffsets[i].z);
+        Vector3 np = vec(it->pos.x + dx, it->pos.y + dy, it->pos.z);
+        float gz = 0.f;
+        if (g_surfaceSnap && std::isfinite(g_dragLift[i]) && game::groundZ(np, &gz)) np.z = gz + g_dragLift[i];
+        it->pos = np;
         if (game::exists(it->e)) ENTITY::SET_ENTITY_COORDS(it->e, it->pos, FALSE, FALSE, FALSE, FALSE, -1.0f);
     }
 }
@@ -1302,7 +1327,7 @@ void drawHud() {
         ui::text(h, 0.5f, 0.955f + ui::PY(5), 0.0130f, ui::kText, 1);
     } else if (g_showHelp) {
         std::string h = g_pv.on ? "LMB/F place   Wheel or Z/X turn   Tab tilt mode (IJKL tilt)   Esc stop placing"
-                                : "LMB/F select (Shift add)   RMB drag   IJKL move   U/O down/up   Z/X turn   Tab move/rotate   C copy   Del delete   "
+                                : "LMB select (hold: drag)   F select   Shift add   IJKL move   U/O down/up   Z/X turn   Tab move/rotate   C copy   Del delete   "
                                   "G ground   Ctrl+Z undo   Ctrl+S save   Wheel turn / fly speed";
         h += "   |   WASD fly  Q/E down/up  Shift fast  H menu  " + kKeyNames[size_t(g_keyIdx)] + " leave";
         const float w = ui::textWidth(h, 0.0130f) + ui::PX(24);
@@ -1845,8 +1870,6 @@ void tick(double now, float dt) {
         else if (ctrl && ui::keyPressed('S')) saveCurrent();
         else {
             const bool padA = ui::padPressed(ui::P_A), padB = ui::padPressed(ui::P_B), padX = ui::padPressed(ui::P_X), padY = ui::padPressed(ui::P_Y);
-            if (padA) { g_aWorld = true; g_aDownAt = now; }
-            if (!ui::padDown(ui::P_A)) g_aWorld = false;
             if (ui::keyPressed(VK_TAB) || (ui::padPressed(ui::P_R3) && !ui::padDown(ui::P_LB))) g_rotateMode = !g_rotateMode;
             if (ui::padPressed(ui::P_L3)) g_padFast = !g_padFast;
             if (ui::padPressed(ui::P_START)) undo();
@@ -1857,7 +1880,10 @@ void tick(double now, float dt) {
                 } else g_sel.clear();
                 if (ui::current() == g_selPage) ui::refresh();
             }
-            if (ui::mousePressed(0) || ui::keyPressed('F') || padA) {
+            const bool clickL = ui::mousePressed(0);
+            if (clickL || ui::keyPressed('F') || padA) {
+                const bool wasPlacing = g_pv.on;
+                const uint32_t nextBefore = g_nextId;
                 if (g_pv.on) placePreview();
                 else if (g_hoverId) {
                     if (ui::keyDown(VK_SHIFT)) {
@@ -1882,6 +1908,11 @@ void tick(double now, float dt) {
                 }
                 util::log("click: item %u, world %s, %zu items, %zu selected", g_hoverId, g_hoverWorld.valid() ? "yes" : "no",
                           g_items.size(), g_sel.size());
+                // held on, it drags (the left button or A; not F)
+                const uint32_t got = g_hoverId ? g_hoverId : (g_nextId != nextBefore ? nextBefore : 0);
+                g_grab = !wasPlacing && (clickL || padA) && got && std::find(g_sel.begin(), g_sel.end(), got) != g_sel.end();
+                g_grabPad = padA && !clickL;
+                g_grabAt = now;
             }
             if (ui::keyPressed('C') || padY) {
                 if (g_hoverId) { if (Item* i = item(g_hoverId)) copyToPreview(*i); }
