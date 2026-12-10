@@ -1873,8 +1873,8 @@ void tick(double now, float dt) {
                     }
                     if (ui::current() == g_selPage) ui::refresh();
                 } else {
-                    if (!g_items.empty())
-                        util::notify("nothing of yours under the crosshair (place something from Place Prop first)");
+                    if (g_hitOk)
+                        util::notify("that's part of the map itself (buildings, roads, ground): only props, vehicles and peds can be selected");
                     if (!ui::keyDown(VK_SHIFT)) g_sel.clear();
                     if (ui::current() == g_selPage) ui::refresh();
                 }
