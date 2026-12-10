@@ -75,7 +75,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         keyboardHandlerRegister(ui::onKeyboard);
         break;
     case DLL_PROCESS_DETACH:
-        ui::mouseHook(false);  // no hook may point into an unloaded plugin
+        ui::mouseShutdown();  // no hook may point into an unloaded plugin
         keyboardHandlerUnregister(ui::onKeyboard);
         scriptUnregister(module);
         break;

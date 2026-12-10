@@ -24,7 +24,7 @@ int g_fwheel = 0;
 bool g_clickNow[2] = {false, false};
 
 LRESULT CALLBACK mouseProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION) {
+    if (code == HC_ACTION && g_hookOn) {  // counts only while the editor is on
         const MSLLHOOKSTRUCT* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
         if (!(m->flags & LLMHF_INJECTED)) {
             switch (wp) {
@@ -46,11 +46,17 @@ LRESULT CALLBACK mouseProc(int code, WPARAM wp, LPARAM lp) {
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
+// One hook for the plugin's life, made the first time the editor opens; the editor turns counting on and off.
+// The module handle given is the game's exe, never this plugin's: ViceHook maps plugins itself, so Windows doesn't
+// know this one as loaded, and given its handle it loads IMZMapEditor.asi a second time for the hook (a second copy
+// of the editor, whose code it then unmaps while that copy's scripts still run: the 1.0.0 crash). A low-level hook's
+// procedure runs in this thread, so the module is only a formality.
 DWORD WINAPI hookThread(LPVOID) {
     MSG msg;
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // make the message queue before anyone posts WM_QUIT
-    HHOOK h = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, g_module, 0);
-    if (!h) { util::log("mouse hook failed (%lu): mouse look off", GetLastError()); g_hookOn = false; return 0; }
+    HHOOK h = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, GetModuleHandleW(nullptr), 0);
+    if (!h) { util::log("mouse hook failed (%lu): mouse look off", GetLastError()); return 0; }
+    util::log("mouse hook on");
     g_hook = h;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {}
     if (HHOOK left = static_cast<HHOOK>(InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_hook), nullptr)))
@@ -180,31 +186,30 @@ void consume(int vk) { if (vk > 0 && vk < 256) g_consumed[vk] = true; }
 bool mouseDown(int b) { return g_mouse[b & 1]; }
 bool mousePressed(int b) { return (g_mouse[b & 1] && !g_mousePrev[b & 1]) || g_clickNow[b & 1]; }
 void mouseHook(bool on) {
-    if (on == g_hookOn) return;
-    if (on) {
-        g_hookOn = true;
-        InterlockedExchange(&g_mdx, 0);
-        InterlockedExchange(&g_mdy, 0);
-        g_hookThread = CreateThread(nullptr, 0, hookThread, nullptr, 0, &g_hookThreadId);
-        if (!g_hookThread) g_hookOn = false;
-    } else {
-        g_hookOn = false;
-        // unhook from here (any thread may), so it's gone even if the hook thread never runs again (plugin unload)
-        if (HHOOK h = static_cast<HHOOK>(InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_hook), nullptr)))
-            UnhookWindowsHookEx(h);
-        if (g_hookThread) {
-            PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
-            CloseHandle(g_hookThread);
-            g_hookThread = nullptr;
-        }
-        InterlockedExchange(&g_mbtn[0], 0);
-        InterlockedExchange(&g_mbtn[1], 0);
+    InterlockedExchange(&g_mdx, 0);
+    InterlockedExchange(&g_mdy, 0);
+    InterlockedExchange(&g_mwheel, 0);
+    InterlockedExchange(&g_mbtn[0], 0);
+    InterlockedExchange(&g_mbtn[1], 0);
+    g_hookOn = on;
+    if (on && !g_hookThread) g_hookThread = CreateThread(nullptr, 0, hookThread, nullptr, 0, &g_hookThreadId);
+}
+void mouseShutdown() {
+    g_hookOn = false;
+    // unhook from here too, so no hook points into this plugin even if its thread never runs again
+    if (HHOOK h = static_cast<HHOOK>(InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_hook), nullptr)))
+        UnhookWindowsHookEx(h);
+    if (g_hookThread) {
+        PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_hookThread, 250);  // let it leave this plugin's code before the plugin goes
+        CloseHandle(g_hookThread);
+        g_hookThread = nullptr;
     }
 }
 bool mouseMoved(float* dx, float* dy) {
     *dx = g_fdx;
     *dy = g_fdy;
-    return g_hookOn;
+    return g_hookOn && g_hook != nullptr;
 }
 int mouseWheel() { return g_fwheel; }
 bool padConnected() { return g_padOk; }

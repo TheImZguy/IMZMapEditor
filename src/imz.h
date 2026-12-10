@@ -73,7 +73,8 @@ bool mousePressed(int button);
 bool mouseReleased(int button);
 // Mouse movement and wheel, read with a low-level mouse hook while the editor is on (the game's own camera doesn't
 // turn while a script camera renders, so its rotation can't be followed). Counts since the last frame.
-void mouseHook(bool on);
+void mouseHook(bool on);    // count mouse input (on while the editor is)
+void mouseShutdown();       // plugin unload: remove the hook
 bool mouseMoved(float* dx, float* dy);  // pixels; false if the hook isn't running
 int mouseWheel();                       // notches, + away from you
 

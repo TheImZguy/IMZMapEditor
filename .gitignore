@@ -9,3 +9,4 @@ dist/
 *.v2
 *.new
 __pycache__/
+*.v3
