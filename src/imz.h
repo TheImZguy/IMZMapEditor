@@ -19,7 +19,7 @@
 
 #include "natives.h"
 
-#define IMZ_VERSION "1.0.1"
+#define IMZ_VERSION "1.0.2"
 constexpr uint32_t kGameBuild = 1794606036u;  // 1.0.2.1
 
 extern HMODULE g_module;
