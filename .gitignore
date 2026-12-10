@@ -10,3 +10,4 @@ dist/
 *.new
 __pycache__/
 *.v3
+*.v[0-9]

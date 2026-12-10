@@ -1,7 +1,9 @@
 # IMZ Map Editor
 
-A map editor for GTA VI (game build 1.0.2.1), as a ViceHook plugin. Works with ViceHook 0.2.1 (the build that comes
-with Kerosene) and ViceHook 0.5.0.
+![IMZ Map Editor](images/banner.png)
+
+A map editor for GTA VI (game build 1.0.2.1), as a ViceHook plugin. Tested with ViceHook 0.3.2; it uses only
+calls that ViceHook 0.2.1 to 0.5.0 all have.
 
 ## Install
 
