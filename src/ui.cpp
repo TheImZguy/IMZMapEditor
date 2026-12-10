@@ -12,65 +12,116 @@ int g_seen[256];               // presses already taken by an earlier frame
 bool g_pressedNow[256];
 bool g_consumed[256];
 bool g_mouse[2], g_mousePrev[2];
-// low-level mouse hook (its own thread with a message loop)
+// Mouse by Raw Input, in its own thread with a message-only window. The mouse's own counts, so no cursor position is
+// involved: reading moves as "where the cursor goes minus where it is" (a low-level hook) gave a constant false move
+// under larp, which keeps putting the cursor back, and display scaling (1.0.0: the camera went round in circles).
+// While the editor is on, this window takes the process's raw mouse (only one window can have it), so the game gets
+// none; when it's off, whatever had it before gets it back.
 volatile LONG g_mdx = 0, g_mdy = 0, g_mwheel = 0, g_mbtn[2] = {0, 0}, g_mclicks[2] = {0, 0};
-volatile bool g_hookOn = false;
-volatile bool g_hookFocus = false;
-volatile LONG g_kbmTick = 0;  // GetTickCount of the last real keyboard or mouse input  // the game is in front (set each frame): only then are moves taken
+volatile bool g_hookOn = false;     // the editor wants the mouse
+volatile bool g_rawOn = false;      // raw mouse registered to our window
+volatile bool g_hookFocus = false;  // the game is in front (set each frame): only then are moves taken
+volatile LONG g_kbmTick = 0;        // GetTickCount of the last real keyboard or mouse input
 HANDLE g_hookThread = nullptr;
-HHOOK volatile g_hook = nullptr;
 DWORD g_hookThreadId = 0;
+HWND g_rawWnd = nullptr;
+RAWINPUTDEVICE g_prevMouse{};
+bool g_prevValid = false;
+LONG g_absX = -1, g_absY = -1;
 LONG g_seenClicks[2] = {0, 0};
 float g_fdx = 0, g_fdy = 0;
 int g_fwheel = 0;
 bool g_clickNow[2] = {false, false};
+constexpr UINT kMsgRawOn = WM_APP + 1, kMsgRawOff = WM_APP + 2;
 
-LRESULT CALLBACK mouseProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && g_hookOn) {  // counts only while the editor is on
-        const MSLLHOOKSTRUCT* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-        if (!(m->flags & LLMHF_INJECTED)) {
-            InterlockedExchange(&g_kbmTick, LONG(GetTickCount()));
-            switch (wp) {
-            case WM_MOUSEMOVE: {
-                // The hook runs before the cursor moves: the move is the new point minus where the cursor is now.
-                // Both in physical pixels (this thread is per-monitor DPI aware; a scaled GetCursorPos against the
-                // physical point gave a move that never reached zero, and the camera turned by itself).
-                POINT cur;
-                if (g_hookFocus && GetPhysicalCursorPos(&cur)) {
-                    InterlockedExchangeAdd(&g_mdx, m->pt.x - cur.x);
-                    InterlockedExchangeAdd(&g_mdy, m->pt.y - cur.y);
-                    return 1;  // the cursor stays put (no edge stops the turn) and the game doesn't see the move
-                }
-                break;
-            }
-            case WM_MOUSEWHEEL: InterlockedExchangeAdd(&g_mwheel, short(HIWORD(m->mouseData)) / WHEEL_DELTA); break;
-            case WM_LBUTTONDOWN: InterlockedExchange(&g_mbtn[0], 1); InterlockedIncrement(&g_mclicks[0]); break;
-            case WM_LBUTTONUP: InterlockedExchange(&g_mbtn[0], 0); break;
-            case WM_RBUTTONDOWN: InterlockedExchange(&g_mbtn[1], 1); InterlockedIncrement(&g_mclicks[1]); break;
-            case WM_RBUTTONUP: InterlockedExchange(&g_mbtn[1], 0); break;
-            }
+void rawMouse(const RAWMOUSE& m) {
+    if (!g_hookOn || !g_hookFocus) return;
+    InterlockedExchange(&g_kbmTick, LONG(GetTickCount()));
+    if (m.usFlags & MOUSE_MOVE_ABSOLUTE) {  // tablets, remote desktop: 0..65535 over the screen
+        const bool virt = (m.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+        const int w = GetSystemMetrics(virt ? SM_CXVIRTUALSCREEN : SM_CXSCREEN), h = GetSystemMetrics(virt ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+        if (g_absX >= 0) {
+            InterlockedExchangeAdd(&g_mdx, LONG((m.lLastX - g_absX) * LONGLONG(w) / 65535));
+            InterlockedExchangeAdd(&g_mdy, LONG((m.lLastY - g_absY) * LONGLONG(h) / 65535));
+        }
+        g_absX = m.lLastX;
+        g_absY = m.lLastY;
+    } else {
+        InterlockedExchangeAdd(&g_mdx, m.lLastX);
+        InterlockedExchangeAdd(&g_mdy, m.lLastY);
+    }
+    const USHORT f = m.usButtonFlags;
+    if (f & RI_MOUSE_LEFT_BUTTON_DOWN) { InterlockedExchange(&g_mbtn[0], 1); InterlockedIncrement(&g_mclicks[0]); }
+    if (f & RI_MOUSE_LEFT_BUTTON_UP) InterlockedExchange(&g_mbtn[0], 0);
+    if (f & RI_MOUSE_RIGHT_BUTTON_DOWN) { InterlockedExchange(&g_mbtn[1], 1); InterlockedIncrement(&g_mclicks[1]); }
+    if (f & RI_MOUSE_RIGHT_BUTTON_UP) InterlockedExchange(&g_mbtn[1], 0);
+    if (f & RI_MOUSE_WHEEL) InterlockedExchangeAdd(&g_mwheel, short(m.usButtonData) / WHEEL_DELTA);
+}
+LRESULT CALLBACK rawWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INPUT) {
+        alignas(8) BYTE buf[256];
+        UINT size = sizeof(buf);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) != UINT(-1)) {
+            const RAWINPUT* ri = reinterpret_cast<const RAWINPUT*>(buf);
+            if (ri->header.dwType == RIM_TYPEMOUSE) rawMouse(ri->data.mouse);
         }
     }
-    return CallNextHookEx(nullptr, code, wp, lp);
+    return DefWindowProcW(w, msg, wp, lp);
 }
-// One hook for the plugin's life, made the first time the editor opens; the editor turns counting on and off.
-// The module handle given is the game's exe, never this plugin's: ViceHook maps plugins itself, so Windows doesn't
-// know this one as loaded, and given its handle it loads IMZMapEditor.asi a second time for the hook (a second copy
-// of the editor, whose code it then unmaps while that copy's scripts still run: the 1.0.0 crash). A low-level hook's
-// procedure runs in this thread, so the module is only a formality.
+void rawRegister() {
+    if (g_rawOn || !g_rawWnd) return;
+    // remember who had the raw mouse, to give it back
+    g_prevValid = false;
+    UINT n = 0;
+    GetRegisteredRawInputDevices(nullptr, &n, sizeof(RAWINPUTDEVICE));
+    if (n > 0) {
+        std::vector<RAWINPUTDEVICE> devs(n);
+        if (GetRegisteredRawInputDevices(devs.data(), &n, sizeof(RAWINPUTDEVICE)) != UINT(-1))
+            for (UINT i = 0; i < n; ++i)
+                if (devs[i].usUsagePage == 1 && devs[i].usUsage == 2) { g_prevMouse = devs[i]; g_prevValid = true; }
+    }
+    RAWINPUTDEVICE d{1, 2, RIDEV_INPUTSINK, g_rawWnd};
+    g_absX = g_absY = -1;
+    if (RegisterRawInputDevices(&d, 1, sizeof(d))) {
+        g_rawOn = true;
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            if (g_prevValid) util::log("mouse: raw input on (the game had it: window %p, flags 0x%X; given back on leaving)", g_prevMouse.hwndTarget, g_prevMouse.dwFlags);
+            else util::log("mouse: raw input on");
+        }
+    } else util::log("mouse: raw input failed (%lu): mouse look off", GetLastError());
+}
+void rawUnregister() {
+    if (!g_rawOn) return;
+    g_rawOn = false;
+    if (g_prevValid) {
+        if (!RegisterRawInputDevices(&g_prevMouse, 1, sizeof(g_prevMouse))) util::log("mouse: giving the raw mouse back failed (%lu)", GetLastError());
+    } else {
+        RAWINPUTDEVICE d{1, 2, RIDEV_REMOVE, nullptr};
+        RegisterRawInputDevices(&d, 1, sizeof(d));
+    }
+}
 DWORD WINAPI hookThread(LPVOID) {
     MSG msg;
-    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // make the message queue before anyone posts WM_QUIT
-    typedef HANDLE(WINAPI * SetCtxFn)(HANDLE);
-    if (auto set = reinterpret_cast<SetCtxFn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext")))
-        set(reinterpret_cast<HANDLE>(-4));  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-    HHOOK h = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, GetModuleHandleW(nullptr), 0);
-    if (!h) { util::log("mouse hook failed (%lu): mouse look off", GetLastError()); return 0; }
-    util::log("mouse hook on");
-    g_hook = h;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {}
-    if (HHOOK left = static_cast<HHOOK>(InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_hook), nullptr)))
-        UnhookWindowsHookEx(left);
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // make the message queue before anyone posts to it
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = rawWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"IMZMapEditorRawMouse";
+    RegisterClassExW(&wc);
+    g_rawWnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    if (!g_rawWnd) util::log("mouse: no input window (%lu): mouse look off", GetLastError());
+    if (g_hookOn) rawRegister();
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!msg.hwnd && msg.message == kMsgRawOn) rawRegister();
+        else if (!msg.hwnd && msg.message == kMsgRawOff) rawUnregister();
+        else DispatchMessageW(&msg);
+    }
+    rawUnregister();
+    if (g_rawWnd) DestroyWindow(g_rawWnd);
+    g_rawWnd = nullptr;
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
     return 0;
 }
 float g_winW = 1920.f, g_winH = 1080.f;
@@ -210,15 +261,13 @@ void mouseHook(bool on) {
     InterlockedExchange(&g_mbtn[1], 0);
     g_hookOn = on;
     if (on && !g_hookThread) g_hookThread = CreateThread(nullptr, 0, hookThread, nullptr, 0, &g_hookThreadId);
+    else if (g_hookThread) PostThreadMessageW(g_hookThreadId, on ? kMsgRawOn : kMsgRawOff, 0, 0);
 }
 void mouseShutdown() {
     g_hookOn = false;
-    // unhook from here too, so no hook points into this plugin even if its thread never runs again
-    if (HHOOK h = static_cast<HHOOK>(InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_hook), nullptr)))
-        UnhookWindowsHookEx(h);
     if (g_hookThread) {
-        PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
-        WaitForSingleObject(g_hookThread, 250);  // let it leave this plugin's code before the plugin goes
+        PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);  // the thread gives the raw mouse back and closes its window
+        WaitForSingleObject(g_hookThread, 500);
         CloseHandle(g_hookThread);
         g_hookThread = nullptr;
     }
@@ -226,7 +275,7 @@ void mouseShutdown() {
 bool mouseMoved(float* dx, float* dy) {
     *dx = g_fdx;
     *dy = g_fdy;
-    return g_hookOn && g_hook != nullptr;
+    return g_hookOn && g_rawOn;
 }
 int mouseWheel() { return g_fwheel; }
 bool padConnected() { return g_padOk; }

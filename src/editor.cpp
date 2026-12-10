@@ -491,9 +491,9 @@ void stopCam() {
 void moveCam(float dt, bool menuArrows) {
     float mdx = 0, mdy = 0;
     if (ui::mouseMoved(&mdx, &mdy)) {
-        // mouse look from the low-level hook: 0.12 degrees a pixel at sensitivity 1
-        g_yaw -= mdx * 0.12f * g_mouseSens;
-        g_pitch -= mdy * 0.12f * g_mouseSens * (g_invertY ? -1.f : 1.f);
+        // mouse look from raw input: 0.05 degrees a mouse count at sensitivity 1 (40 degrees an inch at 800 dpi)
+        g_yaw -= mdx * 0.05f * g_mouseSens;
+        g_pitch -= mdy * 0.05f * g_mouseSens * (g_invertY ? -1.f : 1.f);
     } else {
         // no hook: follow the gameplay camera's rotation changes (works only where it keeps turning)
         const Vector3 gr = CAM::GET_GAMEPLAY_CAM_ROT(2);
@@ -513,7 +513,7 @@ void moveCam(float dt, bool menuArrows) {
         const double t = util::now();
         if (t - s_at >= 0.5) {
             if (s_mx != 0 || s_my != 0 || s_rx != 0 || s_ry != 0 || s_lx != 0 || s_ly != 0)
-                util::log("look: mouse %+.0f %+.0f px, pad right %+.2f %+.2f left %+.2f %+.2f (avg of %d frames), yaw %.1f pitch %.1f",
+                util::log("look: mouse %+.0f %+.0f counts, pad right %+.2f %+.2f left %+.2f %+.2f (avg of %d frames), yaw %.1f pitch %.1f",
                           s_mx, s_my, s_rx / s_n, s_ry / s_n, s_lx / s_n, s_ly / s_n, s_n, g_yaw, g_pitch);
             s_at = t; s_mx = s_my = s_rx = s_ry = s_lx = s_ly = 0; s_n = 0;
         }
