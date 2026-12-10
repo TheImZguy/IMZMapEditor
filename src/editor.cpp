@@ -883,13 +883,14 @@ void padTick(double now, float dt) {
 
 // Dragging: hold the left button (or A) after clicking something selected, or hold the right button. A click stays a
 // click: the drag starts only after the button has been held a moment, and the item moves only when the crosshair
-// does. The selection slides on a level plane at its height, relative to where it was grabbed (no jump), and with
-// Surface snap on it follows the ground, keeping its height above it.
+// does. The selection goes onto whatever the crosshair is on (ground, a roof, a ramp, another prop), keeping where
+// it was grabbed (no jump) and its height above the surface. Where the crosshair hits nothing, it slides level.
 bool g_grab = false;      // the left button / A went down on something selected
 bool g_grabPad = false;   // ... and it was A
 double g_grabAt = 0;
+int g_dragFrame = 0;      // frames since the drag started (the first frame's ray still hits the item itself)
 float g_dragZ = 0;
-std::vector<float> g_dragLift;  // each item's height above the ground at the start (NAN: no ground found)
+std::vector<float> g_dragLift;  // each item's height above the surface under it at the start (NAN: none found)
 bool planePoint(float z, Vector3* out) {
     const Vector3 o = camPos(), d = camDir();
     if (std::fabs(d.z) < 1e-4f) return false;
@@ -897,6 +898,19 @@ bool planePoint(float z, Vector3* out) {
     if (t < 0.f || t > 300.f) return false;
     *out = vec(o.x + d.x * t, o.y + d.y * t, z);
     return true;
+}
+// Where the crosshair points for dragging: the surface it hits (not one of the dragged items), else the level plane.
+bool dragPoint(Vector3* out, bool* onSurface) {
+    const Item* hitItem = itemOf(g_hitEnt);
+    const bool selfHit = hitItem && std::find(g_sel.begin(), g_sel.end(), hitItem->id) != g_sel.end();
+    if (g_hitOk && !selfHit) { *out = g_hit; *onSurface = true; return true; }
+    *onSurface = false;
+    return planePoint(g_dragZ, out);
+}
+// The surface under a point (roofs count), probing from a little above `fromZ`.
+bool surfaceZ(Vector3 at, float fromZ, float* z) {
+    at.z = fromZ;
+    return game::groundZ(at, z);  // probes from 2 m above
 }
 void dragTick(double now) {
     if (g_sel.empty() || g_pv.on) { g_dragging = false; g_grab = false; return; }
@@ -906,36 +920,55 @@ void dragTick(double now) {
     if (!want) { g_dragging = false; return; }
     Item* a = item(g_sel[0]);
     if (!a) { g_dragging = false; return; }
-    if (!g_dragging) {
+    if (!g_dragging) {  // start: the next frame's ray looks through the item
         g_dragging = true;
+        g_dragFrame = 0;
+        return;
+    }
+    if (++g_dragFrame == 1) {
         g_dragZ = a->pos.z;
         Vector3 g;
-        if (!planePoint(g_dragZ, &g)) g = a->pos;
+        bool surf = false;
+        if (!dragPoint(&g, &surf)) g = a->pos;
         g_dragOffsets.clear();
         g_dragLift.clear();
         for (uint32_t id : g_sel) {
             Item* it = item(id);
             g_dragOffsets.push_back(it ? vec(it->pos.x - g.x, it->pos.y - g.y, 0) : vec(0, 0, 0));
             float gz = 0.f;
-            g_dragLift.push_back(it && game::groundZ(it->pos, &gz) ? it->pos.z - gz : NAN);
+            g_dragLift.push_back(it && surfaceZ(it->pos, it->pos.z, &gz) ? it->pos.z - gz : NAN);
         }
         return;
     }
     Vector3 p;
-    if (!planePoint(g_dragZ, &p) || g_dragOffsets.empty()) return;
+    bool onSurface = false;
+    if (!dragPoint(&p, &onSurface) || g_dragOffsets.empty()) return;
     // the first item lands on the grid; the rest keep their places around it
     const float dx = snapGrid(p.x + g_dragOffsets[0].x) - a->pos.x, dy = snapGrid(p.y + g_dragOffsets[0].y) - a->pos.y;
-    if (std::fabs(dx) < 0.001f && std::fabs(dy) < 0.001f) return;
-    beginMod(now);
+    bool moved = std::fabs(dx) > 0.001f || std::fabs(dy) > 0.001f;
+    std::vector<Vector3> to;
     for (size_t i = 0; i < g_sel.size() && i < g_dragOffsets.size(); ++i) {
         Item* it = item(g_sel[i]);
-        if (!it) continue;
+        if (!it) { to.push_back(vec(0, 0, 0)); continue; }
         Vector3 np = vec(it->pos.x + dx, it->pos.y + dy, it->pos.z);
-        float gz = 0.f;
-        if (g_surfaceSnap && std::isfinite(g_dragLift[i]) && game::groundZ(np, &gz)) np.z = gz + g_dragLift[i];
-        it->pos = np;
+        if (g_surfaceSnap && std::isfinite(g_dragLift[i])) {
+            // from the crosshair's surface (a roof) or, in the open, from where the item is
+            float gz = 0.f;
+            if (surfaceZ(np, onSurface ? p.z + 0.5f : it->pos.z, &gz)) np.z = gz + g_dragLift[i];
+            else if (onSurface) np.z = p.z + g_dragLift[i];
+        }
+        if (std::fabs(np.z - it->pos.z) > 0.001f) moved = true;
+        to.push_back(np);
+    }
+    if (!moved) return;
+    beginMod(now);
+    for (size_t i = 0; i < to.size(); ++i) {
+        Item* it = item(g_sel[i]);
+        if (!it) continue;
+        it->pos = to[i];
         if (game::exists(it->e)) ENTITY::SET_ENTITY_COORDS(it->e, it->pos, FALSE, FALSE, FALSE, FALSE, -1.0f);
     }
+    g_dragZ = a->pos.z;  // the level plane goes up and down with it
 }
 
 std::string modelLabel(uint64_t key) {
