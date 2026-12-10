@@ -216,6 +216,8 @@ struct Item {
     uint64_t key = 0;
     Vector3 pos, rot;  // rot in degrees: x pitch, y roll, z yaw
     bool frozen = true, collision = true, visible = true, invincible = false;
+    bool fromWorld = false;  // the game's own object, taken over this session: origin is where the game had it
+    Vector3 origin;
     Entity e;
 };
 struct Hide {
@@ -374,10 +376,34 @@ void removeItem(uint32_t id) {
     }
     g_sel.erase(std::remove(g_sel.begin(), g_sel.end(), id), g_sel.end());
 }
+constexpr float kTakeHideRadius = 0.3f;
+void worldHide(const Item& it) {
+    Hide h;
+    h.key = it.key;
+    h.model = it.model;
+    h.pos = it.origin;
+    h.radius = kTakeHideRadius;
+    vh::invoke<void>(kCreateModelHide, h.pos, h.radius, h.key, TRUE, TRUE);
+    g_hides.push_back(h);
+}
+void worldUnhide(const Item& it) {
+    for (size_t i = 0; i < g_hides.size(); ++i) {
+        const Hide& h = g_hides[i];
+        if (h.key == it.key && h.radius == kTakeHideRadius && game::dist(h.pos, it.origin) < 0.01f) {
+            vh::invoke<void>(kRemoveModelHide, h.pos, h.radius, h.key, FALSE);
+            g_hides.erase(g_hides.begin() + long(i));
+            return;
+        }
+    }
+}
 void deleteItems(std::vector<uint32_t> ids) {
     Op op{OP_DEL, {}};
     for (uint32_t id : ids)
-        if (Item* it = item(id)) { op.items.push_back(*it); op.items.back().e = Entity{}; }
+        if (Item* it = item(id)) {
+            op.items.push_back(*it);
+            op.items.back().e = Entity{};
+            if (it->fromWorld && it->kind == PROP) worldHide(*it);  // or the game puts its own back
+        }
     for (uint32_t id : ids) removeItem(id);
     if (!op.items.empty()) pushOp(std::move(op));
 }
@@ -388,12 +414,26 @@ void undo() {
     g_undo.pop_back();
     if (op.type == OP_ADD) {
         for (const Item& it : op.items) {
-            if (item(it.id)) removeItem(it.id);
+            Item* cur = item(it.id);
+            if (cur && it.fromWorld && game::exists(cur->e)) {
+                // a take-over: the game gets its object back, where it was
+                const Entity e = cur->e;
+                ENTITY::SET_ENTITY_COORDS(e, it.origin, FALSE, FALSE, FALSE, FALSE, -1.0f);
+                setRot(e, it.rot);
+                ENTITY::FREEZE_ENTITY_POSITION(e, FALSE);
+                ENTITY::SET_ENTITY_INVINCIBLE(e, FALSE);
+                ENTITY::SET_ENTITY_CAN_BE_DAMAGED(e, TRUE);
+                g_items.erase(std::remove_if(g_items.begin(), g_items.end(), [&](const Item& x) { return x.id == it.id; }), g_items.end());
+                g_sel.erase(std::remove(g_sel.begin(), g_sel.end(), it.id), g_sel.end());
+            } else if (cur) removeItem(it.id);
             else g_cancelled.push_back(it.id);  // still being created
         }
         util::notify("undo: removed %zu", op.items.size());
     } else if (op.type == OP_DEL) {
-        for (const Item& it : op.items) spawnItem(it);
+        for (const Item& it : op.items) {
+            if (it.fromWorld && it.kind == PROP) worldUnhide(it);
+            spawnItem(it);
+        }
         util::notify("undo: brought back %zu", op.items.size());
     } else {
         for (const Item& before : op.items) {
@@ -761,9 +801,13 @@ void snapSelectionToGround() {
     }
     g_modOpen = false;
 }
+void padPutMenuAway() {
+    if (ui::usingPad()) ui::setMenuVisible(false);  // pad: A places now (with the menu up A works the menu); B brings it back
+}
 void copyToPreview(const Item& src) {
     g_sel.clear();
     startPreview(src.kind, src.model, src.key, src.rot);
+    padPutMenuAway();
 }
 
 // Keys for the selection (or the preview's rotation). Held keys move smoothly; with grid / angle snap each press
@@ -873,6 +917,45 @@ std::string modelLabel(uint64_t key) {
     const int c = findCat(key);
     return c >= 0 ? g_cat[size_t(c)].name : util::fmt("0x%016llX", (unsigned long long)key);
 }
+// Selecting one of the game's own objects makes it a map item: the editor keeps that object (moving, turning,
+// deleting it like your own) and saves it with the map. A prop moved or deleted is hidden where the game had it,
+// so the game's own doesn't come back there when the map loads. Undo gives it back to the game.
+bool yes(uint32_t v) { return (v & 0xFF) != 0; }  // a native's BOOL: only the low byte is set
+uint32_t takeOver(const Entity& w) {
+    if (!game::exists(w) || w == game::me()) return 0;
+    int kind = PROP;
+    if (yes(uint32_t(ENTITY::IS_ENTITY_A_PED(w)))) {
+        if (yes(uint32_t(PED::IS_PED_A_PLAYER(w)))) { util::notify("that's a player"); return 0; }
+        kind = PED;
+    } else if (yes(uint32_t(ENTITY::IS_ENTITY_A_VEHICLE(w)))) {
+        const Entity driver = VEHICLE::GET_PED_IN_VEHICLE_SEAT(w, -1);
+        if (game::exists(driver)) { util::notify("someone is driving it"); return 0; }
+        kind = VEHICLE;
+    }
+    Item it;
+    it.id = newId();
+    it.kind = kind;
+    it.key = game::modelOf(w);
+    it.model = modelLabel(it.key);
+    it.pos = game::coords(w);
+    it.rot = readRot(w);
+    it.invincible = kind != PROP;
+    it.fromWorld = true;
+    it.origin = it.pos;
+    it.e = w;
+    ENTITY::SET_ENTITY_AS_MISSION_ENTITY(w, TRUE, TRUE);
+    if (kind == PED) {
+        PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(w, TRUE);
+        PED::SET_PED_KEEP_TASK(w, TRUE);
+    }
+    learnUnits(w);
+    applyItem(it);
+    g_items.push_back(it);
+    pushOp(Op{OP_ADD, {it}});
+    util::notify("%s is now part of your map (Ctrl+Z / Start gives it back)", it.model.c_str());
+    util::log("took over the game's %s %s", kKindNames[kind], it.model.c_str());
+    return it.id;
+}
 void hideWorldObject(const Entity& e) {
     if (!game::exists(e)) return util::notify("look at a world object first (the crosshair turns blue)");
     Hide h;
@@ -916,6 +999,10 @@ std::string mapXml() {
                        kKindNames[it.kind], it.model.c_str(), (unsigned long long)it.key, it.pos.x, it.pos.y, it.pos.z, it.rot.x,
                        it.rot.y, it.rot.z, int(it.frozen), int(it.collision), int(it.visible), int(it.invincible));
     }
+    for (const Item& it : g_items)
+        if (it.fromWorld && it.kind == PROP && game::dist(it.pos, it.origin) > kTakeHideRadius)
+            s += util::fmt("  <Hide model=\"%s\" key=\"0x%016llX\" x=\"%.4f\" y=\"%.4f\" z=\"%.4f\" radius=\"%.2f\"/>\n", it.model.c_str(),
+                           (unsigned long long)it.key, it.origin.x, it.origin.y, it.origin.z, kTakeHideRadius);
     for (const Hide& h : g_hides)
         s += util::fmt("  <Hide model=\"%s\" key=\"0x%016llX\" x=\"%.4f\" y=\"%.4f\" z=\"%.4f\" radius=\"%.2f\"/>\n", h.model.c_str(),
                        (unsigned long long)h.key, h.pos.x, h.pos.y, h.pos.z, h.radius);
@@ -1779,11 +1866,14 @@ void tick(double now, float dt) {
                         g_sel = {g_hoverId};
                     }
                     if (ui::current() == g_selPage) ui::refresh();
+                } else if (g_hoverWorld.valid()) {
+                    if (const uint32_t id = takeOver(g_hoverWorld)) {
+                        if (ui::keyDown(VK_SHIFT)) g_sel.push_back(id);
+                        else g_sel = {id};
+                    }
+                    if (ui::current() == g_selPage) ui::refresh();
                 } else {
-                    if (g_hoverWorld.valid())
-                        util::notify("that's the game's own %s: C copies it into your map, Shift+Delete hides it",
-                                     modelLabel(game::modelOf(g_hoverWorld)).c_str());
-                    else if (!g_items.empty())
+                    if (!g_items.empty())
                         util::notify("nothing of yours under the crosshair (place something from Place Prop first)");
                     if (!ui::keyDown(VK_SHIFT)) g_sel.clear();
                     if (ui::current() == g_selPage) ui::refresh();
@@ -1797,7 +1887,7 @@ void tick(double now, float dt) {
                 else if (g_hoverWorld.valid()) {
                     const uint64_t k = game::modelOf(g_hoverWorld);
                     const int c = findCat(k);
-                    if (c >= 0) startPreview(g_cat[size_t(c)].kind, g_cat[size_t(c)].name, k, readRot(g_hoverWorld));
+                    if (c >= 0) { startPreview(g_cat[size_t(c)].kind, g_cat[size_t(c)].name, k, readRot(g_hoverWorld)); padPutMenuAway(); }
                     else util::notify("this world object's model isn't in the catalogue");
                 }
             }

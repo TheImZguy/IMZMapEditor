@@ -49,7 +49,7 @@ Crosshair colours: white nothing, blue a world object, yellow one of yours, gree
 | L3 | fast flying on or off |
 | View | show or hide the menu |
 | D-pad, A, B | menu: choose, select, back |
-| A | place, or select what you look at (hold to drag it) |
+| A | place, or select what you look at (hold to drag it); works the menu while the menu is shown |
 | LB / RB | turn |
 | D-pad (menu hidden) | raise / lower and slide, or tilt in rotate mode |
 | R3 | switch move / rotate mode |
@@ -69,6 +69,7 @@ Crosshair colours: white nothing, blue a world object, yellow one of yours, gree
 - Frozen / physics, collision, visible, invincible per item.
 - Copy tools: line, circle and grid of the selected item.
 - Hide the game's own objects (saved with the map).
+- Select the game's own props, parked vehicles and peds to make them part of your map: move, turn or delete them like your own (undo gives them back).
 - Undo (200 steps), autosave, load on start (kept apart from the map you edit, and can be unloaded), coordinate export.
 
 ## Building
