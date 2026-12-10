@@ -504,6 +504,20 @@ void moveCam(float dt, bool menuArrows) {
         g_lastGpRot = gr;
         g_haveGpRot = true;
     }
+    // look report for the log (twice a second while anything turns the camera)
+    {
+        static double s_at = 0;
+        static float s_mx = 0, s_my = 0, s_rx = 0, s_ry = 0, s_lx = 0, s_ly = 0;
+        static int s_n = 0;
+        s_mx += mdx; s_my += mdy; s_rx += ui::padRX(); s_ry += ui::padRY(); s_lx += ui::padLX(); s_ly += ui::padLY(); ++s_n;
+        const double t = util::now();
+        if (t - s_at >= 0.5) {
+            if (s_mx != 0 || s_my != 0 || s_rx != 0 || s_ry != 0 || s_lx != 0 || s_ly != 0)
+                util::log("look: mouse %+.0f %+.0f px, pad right %+.2f %+.2f left %+.2f %+.2f (avg of %d frames), yaw %.1f pitch %.1f",
+                          s_mx, s_my, s_rx / s_n, s_ry / s_n, s_lx / s_n, s_ly / s_n, s_n, g_yaw, g_pitch);
+            s_at = t; s_mx = s_my = s_rx = s_ry = s_lx = s_ly = 0; s_n = 0;
+        }
+    }
     // controller: right stick looks
     g_yaw -= ui::padRX() * 130.f * g_mouseSens * dt;
     g_pitch += ui::padRY() * 90.f * g_mouseSens * dt * (g_invertY ? -1.f : 1.f);

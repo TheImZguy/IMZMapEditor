@@ -15,7 +15,8 @@ bool g_mouse[2], g_mousePrev[2];
 // low-level mouse hook (its own thread with a message loop)
 volatile LONG g_mdx = 0, g_mdy = 0, g_mwheel = 0, g_mbtn[2] = {0, 0}, g_mclicks[2] = {0, 0};
 volatile bool g_hookOn = false;
-volatile bool g_hookFocus = false;  // the game is in front (set each frame): only then are moves taken
+volatile bool g_hookFocus = false;
+volatile LONG g_kbmTick = 0;  // GetTickCount of the last real keyboard or mouse input  // the game is in front (set each frame): only then are moves taken
 HANDLE g_hookThread = nullptr;
 HHOOK volatile g_hook = nullptr;
 DWORD g_hookThreadId = 0;
@@ -28,6 +29,7 @@ LRESULT CALLBACK mouseProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && g_hookOn) {  // counts only while the editor is on
         const MSLLHOOKSTRUCT* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
         if (!(m->flags & LLMHF_INJECTED)) {
+            InterlockedExchange(&g_kbmTick, LONG(GetTickCount()));
             switch (wp) {
             case WM_MOUSEMOVE: {
                 // The hook runs before the cursor moves: the move is the new point minus where the cursor is now.
@@ -131,7 +133,12 @@ float stick(SHORT v) {
 void pollPad(bool focus) {
     RawPad p;
     g_padOk = readPad(&p);
-    if (!focus || !g_padOk) p = RawPad{};
+    // larp plays keyboard and mouse to the game as a virtual pad (WASD the left stick, the mouse the right stick), and
+    // the pad state can include it: while the keyboard or mouse was used in the last second, the pad is ignored, or
+    // the camera turns twice (the mouse, then its late echo on the right stick) and goes round in circles.
+    bool kbmActive = DWORD(GetTickCount() - DWORD(g_kbmTick)) < 1000;
+    for (int k = 0; k < 256 && !kbmActive; ++k) if (g_down[k]) kbmActive = true;  // a key held down
+    if (!focus || !g_padOk || kbmActive) p = RawPad{};
     const double t = util::now();
     bool any = false;
     for (int b = 0; b < P_COUNT; ++b) {
@@ -155,6 +162,7 @@ constexpr int kRows = 15;
 void onKeyboard(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL, BOOL isUp) {
     if (key >= 256) return;
     if (key >= VK_GAMEPAD_A && key <= VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT) return;  // pad buttons: read by pollPad
+    InterlockedExchange(&g_kbmTick, LONG(GetTickCount()));
     if (!isUp) g_usingPad = false;
     g_down[key] = !isUp;
     if (!isUp) g_presses[key] = g_presses[key] + 1;
