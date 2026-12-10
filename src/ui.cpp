@@ -15,6 +15,7 @@ bool g_mouse[2], g_mousePrev[2];
 // low-level mouse hook (its own thread with a message loop)
 volatile LONG g_mdx = 0, g_mdy = 0, g_mwheel = 0, g_mbtn[2] = {0, 0}, g_mclicks[2] = {0, 0};
 volatile bool g_hookOn = false;
+volatile bool g_hookFocus = false;  // the game is in front (set each frame): only then are moves taken
 HANDLE g_hookThread = nullptr;
 HHOOK volatile g_hook = nullptr;
 DWORD g_hookThreadId = 0;
@@ -29,10 +30,14 @@ LRESULT CALLBACK mouseProc(int code, WPARAM wp, LPARAM lp) {
         if (!(m->flags & LLMHF_INJECTED)) {
             switch (wp) {
             case WM_MOUSEMOVE: {
-                POINT cur;  // the hook runs before the cursor moves: the delta is the new point minus the current one
-                if (GetCursorPos(&cur)) {
+                // The hook runs before the cursor moves: the move is the new point minus where the cursor is now.
+                // Both in physical pixels (this thread is per-monitor DPI aware; a scaled GetCursorPos against the
+                // physical point gave a move that never reached zero, and the camera turned by itself).
+                POINT cur;
+                if (g_hookFocus && GetPhysicalCursorPos(&cur)) {
                     InterlockedExchangeAdd(&g_mdx, m->pt.x - cur.x);
                     InterlockedExchangeAdd(&g_mdy, m->pt.y - cur.y);
+                    return 1;  // the cursor stays put (no edge stops the turn) and the game doesn't see the move
                 }
                 break;
             }
@@ -54,6 +59,9 @@ LRESULT CALLBACK mouseProc(int code, WPARAM wp, LPARAM lp) {
 DWORD WINAPI hookThread(LPVOID) {
     MSG msg;
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // make the message queue before anyone posts WM_QUIT
+    typedef HANDLE(WINAPI * SetCtxFn)(HANDLE);
+    if (auto set = reinterpret_cast<SetCtxFn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext")))
+        set(reinterpret_cast<HANDLE>(-4));  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
     HHOOK h = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, GetModuleHandleW(nullptr), 0);
     if (!h) { util::log("mouse hook failed (%lu): mouse look off", GetLastError()); return 0; }
     util::log("mouse hook on");
@@ -160,6 +168,7 @@ void beginFrame() {
         g_consumed[k] = false;
     }
     const bool focus = util::gameFocused();
+    g_hookFocus = focus;
     pollPad(focus);
     const LONG dx = InterlockedExchange(&g_mdx, 0), dy = InterlockedExchange(&g_mdy, 0), wh = InterlockedExchange(&g_mwheel, 0);
     g_fdx = focus ? float(dx) : 0.f;
