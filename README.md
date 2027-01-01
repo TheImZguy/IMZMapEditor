@@ -5,6 +5,10 @@
 A map editor for GTA VI (game build 1.0.2.1), as a ViceHook plugin. Tested with ViceHook 0.3.2; it uses only
 calls that ViceHook 0.2.1 to 0.5.0 all have.
 
+Official author on gta6-mods.fr: TheImZguy
+
+Mod page: https://gta6-mods.fr/en/imz-map-editor/
+
 ## Install
 
 Needs ViceHook (`ViceHook.dll` in your mods folder) and game build 1.0.2.1. Download the zip from Releases.
