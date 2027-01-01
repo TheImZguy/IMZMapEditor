@@ -16,9 +16,22 @@ constexpr uint64_t kCreateVehicle = 0xE964952958DEF7B3ull, kCreatePed = 0x84FAC9
 // Objects: VI_CREATE_OBJECT_ASYNC. Its handler (0x144C129C0) reads 11 cells: model +0x00, position +0x08 (two
 // cells), bools +0x18 / +0x20, an unread cell +0x28, bools +0x30 / +0x38, int +0x40, u64 +0x48 (cancel token),
 // type token +0x50. The game's scripts call it (model, pos, 1, 1, 0, 0, 1, 0, 0, token); the task type is
-// 0x5A67CA801EB43EC7 (the TypeHandle they pass).
+// 0x5A67CA801EB43EC7 (the TypeHandle they pass). Cell 6 (+0x30) is GTA V's "dynamic": a prop made with 0 stays static
+// whatever is done to it later, so one that has to fall is made with 1 (Kerosene 0.14.1 found this in game).
 constexpr uint64_t kObjectTask = 0x5A67CA801EB43EC7ull, kCreateObject = 0xB5D931480F975EE7ull;
+// How long a create is waited for: at least this many frames and at least this long. 300 frames alone are 2 s at 144 fps,
+// and a create given up on that early was made all the same: a second copy nobody owned (Kerosene 0.13.1).
 constexpr int kMaxFrames = 300;
+constexpr double kMaxWaitS = 12.0, kLateWatchS = 600.0;
+
+// Creates given up on, still pinned: tickLate deletes what they turn out to make.
+struct Late {
+    uint64_t holder[4];
+    double since;
+    std::string what;
+};
+std::vector<Late> g_late;
+bool g_timedOut = false;
 
 uint64_t g_imgLo = 0, g_imgHi = 0;
 int g_slot = -1;
@@ -83,10 +96,7 @@ uint64_t currentProgram() {
     return 0;
 }
 
-uint32_t tokenFor(uint64_t prog, uint64_t typeHash) {
-    static uint64_t cProg = 0, cHash = 0;
-    static uint32_t cTok = 0;
-    if (prog == cProg && typeHash == cHash) return cTok;
+uint32_t tokenScan(uint64_t prog, uint64_t typeHash) {
     uint64_t tab = rd64(prog + 0x148);
     uint32_t count = rd32(prog + 0x144);
     for (uint32_t i = 0; i < count && i < 64; ++i) {
@@ -100,13 +110,50 @@ uint32_t tokenFor(uint64_t prog, uint64_t typeHash) {
             uint64_t blk = recs + uint64_t(first - base) * 136;
             if (!readable(blk, size_t(n) * 136)) break;
             for (uint32_t t = 0; t < n; ++t)
-                if (*reinterpret_cast<uint64_t*>(blk + uint64_t(t) * 136 + 0x10) == typeHash) {
-                    cProg = prog, cHash = typeHash, cTok = first + t;
-                    return cTok;
-                }
+                if (*reinterpret_cast<uint64_t*>(blk + uint64_t(t) * 136 + 0x10) == typeHash) return first + t;
         }
     }
     return 0;
+}
+bool tokenIs(uint64_t prog, uint32_t token, uint64_t typeHash) {
+    const uint64_t tab = rd64(prog + 0x148);
+    const uint32_t count = rd32(prog + 0x144);
+    for (uint32_t i = 0; i < count && i < 64; ++i) {
+        const uint64_t e = tab + i * 24ull;
+        if (!readable(e, 24)) break;
+        const uint32_t base = rd32(e + 0x10), end = rd32(e + 0x14);
+        if (token < base || token >= end) continue;
+        const uint64_t recs = rd64(rd64(e) + 0x30);
+        if (recs && rd64(recs + uint64_t(token - base) * 136 + 0x10) == typeHash) return true;
+    }
+    return false;
+}
+// Looking through the records takes a while, so what's found is kept per program and type, and looked at again before
+// it's used (another program may be at that address by now). Not found is kept for a second only.
+uint32_t tokenFor(uint64_t prog, uint64_t typeHash) {
+    struct Known { uint64_t prog, hash; uint32_t token; double at; };
+    static std::vector<Known> known;
+    for (size_t i = 0; i < known.size(); ++i) {
+        const Known k = known[i];
+        if (k.prog != prog || k.hash != typeHash) continue;
+        if (k.token ? tokenIs(prog, k.token, typeHash) : util::now() - k.at < 1.0) return k.token;
+        known.erase(known.begin() + long(i));
+        break;
+    }
+    const uint32_t t = tokenScan(prog, typeHash);
+    if (known.size() > 256) known.clear();
+    known.push_back({prog, typeHash, t, util::now()});
+    return t;
+}
+// The program is the one of the function the script is running at the moment: a few frames on it may be in another that
+// has the type (Kerosene 0.13.1).
+uint32_t tokenSoon(uint64_t prog, uint64_t typeHash) {
+    uint32_t t = tokenFor(prog, typeHash);
+    for (int f = 0; f < 5 && !t; ++f) {
+        WAIT(0);
+        if (const uint64_t p = currentProgram()) t = tokenFor(p, typeHash);
+    }
+    return t;
 }
 
 // Where a strong handle's object is now (the GC moves objects): heap context [block + 0x1470],
@@ -128,7 +175,8 @@ bool finish(uint64_t task, Entity* out, const char* what, std::string* why) {
     reinterpret_cast<void (*)(void*, void*)>(g_imgLo + kPinRva)(holder, reinterpret_cast<void*>(task));
     uint32_t handle = uint32_t(holder[0]);
     if (!handle) { *why = "couldn't hold the task (pin gave no handle)"; return false; }
-    for (int frame = 0; frame < kMaxFrames; ++frame) {
+    const double start = util::now();
+    for (int frame = 0; frame < kMaxFrames || util::now() - start < kMaxWaitS; ++frame) {
         uint64_t at = resolveStrong(handle);
         if (at && readable(at, 0x40)) {
             const uint64_t* q = reinterpret_cast<const uint64_t*>(at);
@@ -144,13 +192,20 @@ bool finish(uint64_t task, Entity* out, const char* what, std::string* why) {
         }
         WAIT(0);
     }
-    // A running task must not be released (that corrupted the heap in ViceHook's tests): leave it pinned.
-    *why = util::fmt("not done after %d frames", kMaxFrames);
-    util::log("spawn: %s still running after %d frames (left pinned)", what, kMaxFrames);
+    // A running task must not be released (that corrupted the heap in ViceHook's tests): leave it pinned, and watch it.
+    g_timedOut = true;
+    Late l;
+    memcpy(l.holder, holder, sizeof(holder));
+    l.since = util::now();
+    l.what = what;
+    g_late.push_back(l);
+    *why = util::fmt("the game didn't finish it in %.0f s", kMaxWaitS);
+    util::log("spawn: %s still running after %.0f s (left pinned; if it's made after all, it's removed)", what, kMaxWaitS);
     return false;
 }
 
 bool ready(std::string* why) {
+    g_timedOut = false;
     if (getGameVersion() != kBuild) { *why = "only build 1.0.2.1 is known"; return false; }
     if (!imageRange()) { *why = "game image not found"; return false; }
     return true;
@@ -163,7 +218,7 @@ bool vehicle(uint64_t key, Vector3 pos, float heading, Vehicle* out, std::string
     if (!ready(why)) return false;
     uint64_t prog = currentProgram();
     if (!prog) { *why = "no script program found on any TLS slot"; return false; }
-    uint32_t token = tokenFor(prog, kVehicleTask);
+    uint32_t token = tokenSoon(prog, kVehicleTask);
     if (!token) { *why = "this script program has no vehicle task type"; return false; }
     // ViceHook's block (spawn.cpp): model +0x00, -1 at +0x1C, position +0x20, heading +0x30, flags 0x10100 +0x38,
     // -1.0f at +0x54, then the cancel token (0) and the type token.
@@ -187,7 +242,7 @@ bool ped(uint64_t key, Vector3 pos, float heading, Ped* out, std::string* why) {
     if (!ready(why)) return false;
     uint64_t prog = currentProgram();
     if (!prog) { *why = "no script program found on any TLS slot"; return false; }
-    uint32_t token = tokenFor(prog, kPedTask);
+    uint32_t token = tokenSoon(prog, kPedTask);
     if (!token) { *why = "this script program has no ped task type"; return false; }
     // The game's own calls: model, position, heading, true, false, true, (unread), per-call u64 (0 works),
     // -15793149, true, two cells {0, managed object} (0, 0 work), type token.
@@ -200,20 +255,84 @@ bool ped(uint64_t key, Vector3 pos, float heading, Ped* out, std::string* why) {
     return finish(task, out, "ped", why);
 }
 
-bool object(uint64_t key, Vector3 pos, Entity* out, std::string* why) {
+// Two calls, both seen working in game: the game's own (static: stays exactly where it's put, the editor's way since
+// 1.0.0) and Kerosene's Spooner's (dynamic: it can fall and be knocked over once it's let go of).
+bool object(uint64_t key, Vector3 pos, bool dynamic, Entity* out, std::string* why) {
     std::string w;
     if (!why) why = &w;
     if (!ready(why)) return false;
     uint64_t prog = currentProgram();
     if (!prog) { *why = "no script program found on any TLS slot"; return false; }
-    uint32_t token = tokenFor(prog, kObjectTask);
+    uint32_t token = tokenSoon(prog, kObjectTask);
     if (!token) { *why = "this script program has no object task type"; return false; }
     uint64_t cells[11] = {key, 0, 0, 1, 1, 0, 0, 1, 0, 0, token};
+    if (dynamic) cells[3] = 0, cells[6] = 1, cells[7] = 0;
     memcpy(&cells[1], &pos, 12);
     nativeInit(kCreateObject);
     for (uint64_t c : cells) nativePush64(c);
     uint64_t task = nativeCall()[0];
     return finish(task, out, "object", why);
+}
+
+bool timedOut() { return g_timedOut; }
+
+// A weapon for an NPC: weapons are inventory items, and the game's own loadouts give an NPC nothing (Kerosene, checked in
+// game). FIT: 0 into a free place, 1 | 2 << 32 in place of what it carries there. Fails where the story script running at
+// the moment has no such task type (Kerosene then borrows another program for the call; that isn't done here).
+Gave give(const Entity& ped, uint32_t weapon, uint64_t fit, std::string* why) {
+    if (!ready(why)) return NOT_NOW;
+    const uint64_t prog = currentProgram();
+    if (!prog) { *why = "no script program found on any TLS slot"; return NOT_NOW; }
+    const uint32_t token = tokenSoon(prog, kVehicleTask);
+    if (!token) { *why = "this script program has no item task type"; return NOT_NOW; }
+    if (!game::exists(ped)) { *why = "the ped is gone"; return REFUSED; }
+    const uint64_t cells[10] = {ped.a, ped.b, 0, 0, weapon, 1ull | (0xFFFFFFFFull << 32), 0xE4DF46D5ull << 32, fit, 0, token};
+    nativeInit(0xF6B90B9A3B4F8493ull);  // VI_GIVE_ITEM_TO_PED_ASYNC
+    for (uint64_t c : cells) nativePush64(c);
+    const uint64_t task = nativeCall()[0];
+    if (!readable(task, 0x40)) { *why = "no task came back"; return REFUSED; }
+    uint64_t holder[4] = {};
+    reinterpret_cast<void (*)(void*, void*)>(g_imgLo + kPinRva)(holder, reinterpret_cast<void*>(task));
+    if (!uint32_t(holder[0])) { *why = "couldn't hold the task"; return REFUSED; }
+    for (int frame = 0; frame < 90; ++frame) {
+        const uint64_t at = resolveStrong(uint32_t(holder[0]));
+        const uint32_t st = at && readable(at, 0x40) ? uint32_t((reinterpret_cast<const uint64_t*>(at)[2] >> 16) & 0xFF) : 0;
+        if (st >= 5) {
+            reinterpret_cast<void (*)(void*, void*)>(g_imgLo + kUnpinRva)(holder, nullptr);
+            if (st != 5) *why = util::fmt("status %u", st);
+            return st == 5 ? GAVE : REFUSED;
+        }
+        WAIT(0);
+    }
+    *why = "still running";  // left pinned: a running task must not be let go of
+    return REFUSED;
+}
+
+// Every frame, script thread: the creates given up on. One the game has finished is let go of, and what it made deleted.
+void tickLate(double now) {
+    if (g_late.empty() || !g_imgLo) return;
+    for (size_t i = 0; i < g_late.size();) {
+        Late& l = g_late[i];
+        const uint64_t at = resolveStrong(uint32_t(l.holder[0]));
+        bool drop = now - l.since > kLateWatchS;  // still running after that: it stays pinned, no longer watched
+        if (at && readable(at, 0x40)) {
+            const uint64_t* q = reinterpret_cast<const uint64_t*>(at);
+            if (((q[2] >> 16) & 0xFF) == 5) {
+                const uint64_t err = q[4];
+                Entity e;
+                e.a = q[5];
+                e.b = q[6];
+                reinterpret_cast<void (*)(void*, void*)>(g_imgLo + kUnpinRva)(l.holder, nullptr);
+                const bool made = !err && e.valid() && game::exists(e);
+                if (made) game::drop(e);
+                util::log("spawn: the %s given up on %.0f s ago is done: %s", l.what.c_str(), now - l.since,
+                          made ? "it was made after all, removed" : "nothing to remove");
+                drop = true;
+            }
+        }
+        if (drop) g_late.erase(g_late.begin() + long(i));
+        else ++i;
+    }
 }
 
 }  // namespace vspawn

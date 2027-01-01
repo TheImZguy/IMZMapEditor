@@ -1,0 +1,52 @@
+# What placed people can do: group|name in the menu|the game's scenario|what it has to be put at (can be left out)
+# The scenario names are from VISE's list (MIT licence, github: VISE). Add your own lines if you know more of them.
+Stand|Wait|stand_wait
+Stand|Stand Around|stand_generic
+Stand|Arms Crossed|stand_armscrossed
+Stand|Cheer|stand_cheer
+Stand|Smoke|stand_smoke
+Stand|Drink|stand_drink
+Stand|Drunk|stand_drink_drunk
+Stand|Eat|stand_eat_handheldfood
+Stand|On The Phone|stand_cellphone
+Stand|Take A Selfie|stand_cellphone_camera_selfie
+Dance|Hip Hop|stand_dance_hiphop_high
+Dance|Latin|stand_dance_latin_med
+Dance|Techno|stand_dance_techno_high
+Dance|Rock|stand_dance_rock_med
+Work|Guard With Rifle|stand_guard_rifle
+Work|Guard|stand_guard_unarmed
+Work|Police Guard|stand_police_guard
+Work|Mop The Floor|stand_mop_floor
+Work|Sweep|stand_sweep_withpushbroom
+Work|Clipboard|stand_clipboard_inventory
+Work|Weld|kneel_weld_ground
+Work|Fish|stand_fishing
+Work|DJ Techno|prop_djbooth_techno|a DJ booth
+Work|DJ Hip Hop|prop_djbooth_hiphop|a DJ booth
+Exercise|Push-Ups|kneel_pushups_ground
+Exercise|Sit-Ups|lying_ground_situps
+Exercise|Plank|lying_plank
+Exercise|Yoga|sit_ground_yoga
+Exercise|Meditate|sit_ground_meditate
+Sit|On The Ground|sit_ground
+Sit|On The Ground, Smoke|sit_ground_smoke
+Sit|On The Ground, Phone|sit_ground_cellphone
+Sit|Chair|sit_chair|a chair
+Sit|Bench|sit_bench|a bench
+Sit|Bar Stool|sit_barstool|a bar stool
+Sit|Sofa, Watch TV|sit_sofa_middle_watchtv|a sofa
+Sit|Curb|sit_curb|a curb
+Sit|Steps|sit_steps|steps
+Sit|Ledge|sit_ledge|a ledge
+Lie|Sleep|lying_ground_facedown_sleep
+Lie|Passed Out|lying_ground_passedout
+Lie|Sunbathe, Face Up|lying_ground_sunbathe_faceup
+Lie|Sunbathe, Face Down|lying_ground_sunbathe_facedown
+Lie|Beach Chair|lying_beachchair_sunbathe|a beach chair
+Lean|Wall|lean_wall_back|a wall
+Lean|Wall, Smoke|lean_wall_back_smoke|a wall
+Lean|Wall, Phone|lean_wall_back_cellphone|a wall
+Lean|Railing|lean_railing_front|a railing
+Lean|Bar|lean_bar_front|a bar
+Lean|Counter|lean_counter|a counter

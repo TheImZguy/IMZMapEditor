@@ -160,6 +160,29 @@ std::wstring autoloadDir() {
     }
     return dir;
 }
+std::wstring scriptsDir() {
+    static std::wstring dir;
+    if (dir.empty()) {
+        dir = dataDir() + L"Scripts\\";
+        CreateDirectoryW(dir.c_str(), nullptr);
+    }
+    return dir;
+}
+bool readFile(const std::wstring& path, size_t most, std::string* out) {
+    out->clear();
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && out->size() <= most) out->append(buf, n);
+    fclose(f);
+    return out->size() <= most;
+}
+uint64_t fileStamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return 0;
+    return ((uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime) ^ (uint64_t(d.nFileSizeLow) << 20) ^ 1;
+}
 std::vector<std::string> readLines(const std::wstring& path) {
     std::vector<std::string> lines;
     FILE* f = _wfopen(path.c_str(), L"rb");

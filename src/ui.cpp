@@ -16,10 +16,17 @@ bool g_mouse[2], g_mousePrev[2];
 // involved: reading moves as "where the cursor goes minus where it is" (a low-level hook) gave a constant false move
 // under larp, which keeps putting the cursor back, and display scaling (1.0.0: the camera went round in circles).
 // While the editor is on, this window takes the process's raw mouse (only one window can have it), so the game gets
-// none; when it's off, whatever had it before gets it back.
+// none; when it's off, whatever had it before gets it back. Tequila takes it back within a second, for the game's window
+// (its log: "another component took the raw mouse input", then "registered on the game window"; the camera turned a
+// little and stopped). So it's looked after: taken back, its messages are read where they go now, before the game sees them.
 volatile LONG g_mdx = 0, g_mdy = 0, g_mwheel = 0, g_mbtn[2] = {0, 0}, g_mclicks[2] = {0, 0};
 volatile bool g_hookOn = false;     // the editor wants the mouse
-volatile bool g_rawOn = false;      // raw mouse registered to our window
+volatile bool g_rawOn = false;      // raw mouse registered to our window (or read at the window that took it back)
+HHOOK g_hear = nullptr;             // on the thread of that window
+DWORD g_hearThread = 0;
+volatile bool g_hearing = false;
+volatile LONG g_heard = 0;          // mouse messages read there since
+volatile LONG g_gameDown = 0;       // buttons the game saw go down: it gets their release too (bit 0 left, 1 right, 2 middle, 3 and 4 the side ones)
 volatile bool g_hookFocus = false;  // the game is in front (set each frame): only then are moves taken
 volatile LONG g_kbmTick = 0;        // GetTickCount of the last real keyboard or mouse input
 HANDLE g_hookThread = nullptr;
@@ -32,6 +39,37 @@ LONG g_seenClicks[2] = {0, 0};
 float g_fdx = 0, g_fdy = 0;
 int g_fwheel = 0;
 bool g_clickNow[2] = {false, false};
+
+// ViceHook 0.12.0's mouse state and its way to keep clicks and the wheel from the game. This plugin builds against the
+// 0.5.0 SDK and runs on older ones, so both are looked up. The block comes with getMouseState: no export, no block.
+struct VhMouseState { uint32_t size; float x, y; BOOL inside; uint32_t buttons; int32_t wheel; };  // buttons: bit 0 left, 1 right
+typedef BOOL (*GetMouseStateFn)(VhMouseState*);
+constexpr uint32_t kBlockMouse = 4;  // VH_BLOCK_MOUSE
+GetMouseStateFn mouseStateFn() {
+    static bool tried = false;
+    static GetMouseStateFn fn = nullptr;
+    if (!tried) {
+        tried = true;
+        if (HMODULE vh = GetModuleHandleW(L"ViceHook.dll")) fn = reinterpret_cast<GetMouseStateFn>(GetProcAddress(vh, "getMouseState"));
+        util::log("mouse: %s", fn ? "clicks and the wheel are kept from the game while the editor is on"
+                                  : "this ViceHook can't keep clicks from the game (0.12.0 or later can)");
+    }
+    return fn;
+}
+bool g_wheelSeen = false;  // g_wheelTotal holds the last running total
+int32_t g_wheelTotal = 0;
+LONG g_wheelRest = 0;      // raw input: what isn't a whole notch yet
+// Back in the game after Alt+Tab: the layers (larp and its forks) take the cursor again on the first left click in the
+// window, so that one click goes to the game and not to the editor: one each time the game comes to the front. Not needed
+// where the cursor is already held.
+bool g_hadFocus = true, g_handBackDown = false;
+volatile bool g_handBack = false;
+bool g_handedBack = true;  // it had its click since the game came to the front
+bool cursorHeld() {
+    RECT r;
+    if (!GetClipCursor(&r)) return true;
+    return r.right - r.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) || r.bottom - r.top < GetSystemMetrics(SM_CYVIRTUALSCREEN);
+}
 constexpr UINT kMsgRawOn = WM_APP + 1, kMsgRawOff = WM_APP + 2;
 
 void rawMouse(const RAWMOUSE& m) {
@@ -55,7 +93,7 @@ void rawMouse(const RAWMOUSE& m) {
     if (f & RI_MOUSE_LEFT_BUTTON_UP) InterlockedExchange(&g_mbtn[0], 0);
     if (f & RI_MOUSE_RIGHT_BUTTON_DOWN) { InterlockedExchange(&g_mbtn[1], 1); InterlockedIncrement(&g_mclicks[1]); }
     if (f & RI_MOUSE_RIGHT_BUTTON_UP) InterlockedExchange(&g_mbtn[1], 0);
-    if (f & RI_MOUSE_WHEEL) InterlockedExchangeAdd(&g_mwheel, short(m.usButtonData) / WHEEL_DELTA);
+    if (f & RI_MOUSE_WHEEL) InterlockedExchangeAdd(&g_mwheel, short(m.usButtonData));  // 120 a notch; smooth wheels send less at a time
 }
 LRESULT CALLBACK rawWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_INPUT) {
@@ -68,18 +106,107 @@ LRESULT CALLBACK rawWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(w, msg, wp, lp);
 }
+// Another window has the raw mouse: its messages, as its thread takes them from the queue.
+LRESULT CALLBACK hearProc(int code, WPARAM wp, LPARAM lp) {
+    MSG* m = reinterpret_cast<MSG*>(lp);
+    if (code == HC_ACTION && (wp & PM_REMOVE) && m && m->message == WM_INPUT && g_hearing && g_hookOn) {  // it can come with other flags
+        alignas(8) BYTE buf[256];
+        UINT size = sizeof(buf);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(m->lParam), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+            reinterpret_cast<const RAWINPUT*>(buf)->header.dwType == RIM_TYPEMOUSE) {
+            const RAWMOUSE& r = reinterpret_cast<const RAWINPUT*>(buf)->data.mouse;
+            rawMouse(r);  // takes none while another program is in front
+            if (g_hookFocus && InterlockedIncrement(&g_heard) == 1) util::log("mouse: its moves are read there");
+            LONG downs = 0, ups = 0;
+            for (int b = 0; b < 5; ++b) {  // a press and a release bit for each
+                if (r.usButtonFlags >> (b * 2) & 1) downs |= 1 << b;
+                if (r.usButtonFlags >> (b * 2 + 1) & 1) ups |= 1 << b;
+            }
+            bool pass = !g_hookFocus || g_handBack;  // not the editor's
+            if (pass) InterlockedOr(&g_gameDown, downs);
+            if (g_gameDown & ups) pass = true;
+            InterlockedAnd(&g_gameDown, ~ups);
+            if (!pass) {
+                DefWindowProcW(m->hwnd, m->message, m->wParam, m->lParam);  // frees it
+                m->message = WM_NULL;                                     // and the game gets none, as when it's ours
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+// It comes from another window from now on: a release in between was missed. (A button still held is seen without this.)
+void noButtons() {
+    InterlockedExchange(&g_mbtn[0], 0);
+    InterlockedExchange(&g_mbtn[1], 0);
+}
+void hearStop() {
+    if (g_hearing) noButtons();
+    g_hearing = false;
+    if (g_hear) UnhookWindowsHookEx(g_hear);
+    g_hear = nullptr;
+    g_hearThread = 0;
+}
+// Who has the raw mouse now.
+bool rawOwner(RAWINPUTDEVICE* out) {
+    UINT n = 0;
+    GetRegisteredRawInputDevices(nullptr, &n, sizeof(RAWINPUTDEVICE));
+    if (!n) return false;
+    std::vector<RAWINPUTDEVICE> devs(n);
+    const UINT got = GetRegisteredRawInputDevices(devs.data(), &n, sizeof(RAWINPUTDEVICE));
+    if (got == UINT(-1)) return false;
+    for (UINT i = 0; i < got; ++i)
+        if (devs[i].usUsagePage == 1 && devs[i].usUsage == 2) { *out = devs[i]; return true; }
+    return false;
+}
+// Our thread, some 40 times a second while the editor is on: is the raw mouse still ours?
+void rawWatch() {
+    if (!g_rawOn || !g_rawWnd) return;
+    RAWINPUTDEVICE now{};
+    const bool any = rawOwner(&now);
+    if (any && now.hwndTarget == g_rawWnd) { if (g_hear) hearStop(); return; }
+    HWND at = now.hwndTarget;
+    if (any && !at) at = GetForegroundWindow();  // no window named: it goes to the one in front
+    DWORD pid = 0;
+    const DWORD thread = any && at ? GetWindowThreadProcessId(at, &pid) : 0;
+    if (any && !at) return;                                  // nothing is in front
+    if (thread && pid != GetCurrentProcessId()) return;      // another program is (no thread: a window that's gone keeps it)
+    if (thread && g_hear && thread == g_hearThread) return;
+    hearStop();
+    if (thread && (g_hear = SetWindowsHookExW(WH_GETMESSAGE, hearProc, nullptr, thread)) != nullptr) {
+        g_hearThread = thread;
+        g_absX = g_absY = -1;
+        InterlockedExchange(&g_heard, 0);
+        LONG held = 0;
+        const int keys[5] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+        for (int b = 0; b < 5; ++b)
+            if (GetAsyncKeyState(keys[b]) & 0x8000) held |= 1 << b;
+        InterlockedExchange(&g_gameDown, held);
+        noButtons();
+        g_hearing = true;
+        static HWND s_said = nullptr;
+        if (at != s_said) {
+            s_said = at;
+            wchar_t cls[80] = L"";
+            GetClassNameW(at, cls, 80);
+            util::log("mouse: taken back by window %p (%ls): read there from now on", at, cls);
+        }
+        return;
+    }
+    static DWORD s_again = 0;  // nobody has it, or that thread can't be read: ours again, not in a tug of war
+    const DWORD t = GetTickCount();
+    if (s_again && t - s_again < 1000) return;
+    s_again = t ? t : 1;
+    RAWINPUTDEVICE d{1, 2, RIDEV_INPUTSINK, g_rawWnd};
+    const BOOL ok = RegisterRawInputDevices(&d, 1, sizeof(d));
+    noButtons();
+    static bool s_logged = false;
+    if (!s_logged) util::log("mouse: the raw mouse was let go of: taken again (%s)", ok ? "ok" : "refused");
+    s_logged = true;
+}
 void rawRegister() {
     if (g_rawOn || !g_rawWnd) return;
     // remember who had the raw mouse, to give it back
-    g_prevValid = false;
-    UINT n = 0;
-    GetRegisteredRawInputDevices(nullptr, &n, sizeof(RAWINPUTDEVICE));
-    if (n > 0) {
-        std::vector<RAWINPUTDEVICE> devs(n);
-        if (GetRegisteredRawInputDevices(devs.data(), &n, sizeof(RAWINPUTDEVICE)) != UINT(-1))
-            for (UINT i = 0; i < n; ++i)
-                if (devs[i].usUsagePage == 1 && devs[i].usUsage == 2) { g_prevMouse = devs[i]; g_prevValid = true; }
-    }
+    g_prevValid = rawOwner(&g_prevMouse);
     RAWINPUTDEVICE d{1, 2, RIDEV_INPUTSINK, g_rawWnd};
     g_absX = g_absY = -1;
     if (RegisterRawInputDevices(&d, 1, sizeof(d))) {
@@ -95,13 +222,17 @@ void rawRegister() {
 void rawUnregister() {
     if (!g_rawOn) return;
     g_rawOn = false;
-    if (g_prevValid) {
+    hearStop();
+    RAWINPUTDEVICE now{};
+    if (g_prevValid && (!g_prevMouse.hwndTarget || IsWindow(g_prevMouse.hwndTarget))) {
         if (!RegisterRawInputDevices(&g_prevMouse, 1, sizeof(g_prevMouse))) util::log("mouse: giving the raw mouse back failed (%lu)", GetLastError());
-    } else {
+    } else if (!rawOwner(&now) || now.hwndTarget == g_rawWnd) {  // someone who took it meanwhile keeps it
         RAWINPUTDEVICE d{1, 2, RIDEV_REMOVE, nullptr};
         RegisterRawInputDevices(&d, 1, sizeof(d));
     }
 }
+// Moves and the wheel come from raw input. Taken back and nothing read there yet: that window may be read in another way.
+bool rawWorks() { return g_rawOn && (!g_hearing || g_heard); }
 DWORD WINAPI hookThread(LPVOID) {
     MSG msg;
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // make the message queue before anyone posts to it
@@ -113,10 +244,15 @@ DWORD WINAPI hookThread(LPVOID) {
     g_rawWnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
     if (!g_rawWnd) util::log("mouse: no input window (%lu): mouse look off", GetLastError());
     if (g_hookOn) rawRegister();
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!msg.hwnd && msg.message == kMsgRawOn) rawRegister();
-        else if (!msg.hwnd && msg.message == kMsgRawOff) rawUnregister();
-        else DispatchMessageW(&msg);
+    for (bool quit = false; !quit;) {
+        MsgWaitForMultipleObjectsEx(0, nullptr, g_rawOn ? 25 : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        while (!quit && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) quit = true;
+            else if (!msg.hwnd && msg.message == kMsgRawOn) rawRegister();
+            else if (!msg.hwnd && msg.message == kMsgRawOff) rawUnregister();
+            else DispatchMessageW(&msg);
+        }
+        if (!quit) rawWatch();
     }
     rawUnregister();
     if (g_rawWnd) DestroyWindow(g_rawWnd);
@@ -209,7 +345,7 @@ void pollPad(bool focus) {
 // Controller focus: after the d-pad, A and B work the menu; after the sticks or triggers (flying, looking), they work
 // the world, with the menu still shown (its highlight dims). Keyboard and mouse don't use this.
 bool g_padMenu = true;
-constexpr float kX = 0.018f, kY = 0.10f, kW = 0.25f, kRowH = 0.030f, kTS = 0.0165f;
+constexpr float kX = 0.018f, kY = 0.10f, kW = 0.25f, kRowH = 0.030f, kTS = 0.0165f, kHead = 0.062f;
 constexpr int kRows = 15;
 }  // namespace
 
@@ -235,14 +371,46 @@ void beginFrame() {
     const LONG dx = InterlockedExchange(&g_mdx, 0), dy = InterlockedExchange(&g_mdy, 0), wh = InterlockedExchange(&g_mwheel, 0);
     g_fdx = focus ? float(dx) : 0.f;
     g_fdy = focus ? float(dy) : 0.f;
-    g_fwheel = focus ? int(wh) : 0;
+    g_wheelRest = focus ? g_wheelRest + wh : 0;
+    g_fwheel = int(g_wheelRest / WHEEL_DELTA);
+    g_wheelRest -= g_fwheel * WHEEL_DELTA;
+    // ViceHook's own view of the mouse: with the clicks kept from the game, GetAsyncKeyState can say a held button is up.
+    VhMouseState vm{};
+    vm.size = sizeof(vm);
+    const bool vmOk = g_hookOn && focus && mouseStateFn() && mouseStateFn()(&vm);
+    if (vmOk) {
+        if (g_wheelSeen && !rawWorks()) {  // no raw input: the wheel from here
+            const int notches = (vm.wheel - g_wheelTotal) / WHEEL_DELTA;
+            g_fwheel += notches;
+            g_wheelTotal += notches * WHEEL_DELTA;
+        } else g_wheelTotal = vm.wheel;
+        g_wheelSeen = true;
+    }
+    if (!focus) {  // a button or key let go of in another window: its release never comes here
+        for (int k = 0; k < 256; ++k) g_down[k] = false;
+        InterlockedExchange(&g_mbtn[0], 0);
+        InterlockedExchange(&g_mbtn[1], 0);
+    }
     for (int b = 0; b < 2; ++b) {
         g_mousePrev[b] = g_mouse[b];
         const bool hookDown = g_hookOn && g_mbtn[b] != 0;
-        g_mouse[b] = focus && (hookDown || (GetAsyncKeyState(b == 0 ? VK_LBUTTON : VK_RBUTTON) & 0x8000) != 0);
+        g_mouse[b] = focus && (hookDown || (vmOk && (vm.buttons >> b & 1)) || (GetAsyncKeyState(b == 0 ? VK_LBUTTON : VK_RBUTTON) & 0x8000) != 0);
         const LONG c = g_mclicks[b];
         g_clickNow[b] = focus && c != g_seenClicks[b];  // a click too quick to be seen down in any frame still counts
         g_seenClicks[b] = c;
+    }
+    if (!focus) g_handBack = g_handedBack = false;
+    else if (!g_hookOn && g_mouse[0]) g_handedBack = true;  // clicked in the game with the editor off
+    if (focus && !g_hadFocus) {  // a click on the window brought it back: that one is already the layer's
+        g_handBack = g_hookOn && mouseStateFn() && (g_mouse[0] || !cursorHeld());
+        g_handBackDown = false;
+    }
+    g_hadFocus = focus;
+    if (g_handBack && focus) {
+        const bool down = g_mouse[0] || g_clickNow[0];
+        if (down) g_handBackDown = true;
+        else if (g_handBackDown || cursorHeld()) { g_handBack = false; g_handedBack = true; }
+        g_mouse[0] = g_clickNow[0] = false;
     }
     HWND fg = GetForegroundWindow();
     RECT rc;
@@ -262,6 +430,10 @@ void mouseHook(bool on) {
     InterlockedExchange(&g_mwheel, 0);
     InterlockedExchange(&g_mbtn[0], 0);
     InterlockedExchange(&g_mbtn[1], 0);
+    g_wheelSeen = false;
+    g_wheelRest = 0;
+    g_handBack = on && mouseStateFn() && !g_handedBack && !cursorHeld();
+    g_handBackDown = false;
     g_hookOn = on;
     if (on && !g_hookThread) g_hookThread = CreateThread(nullptr, 0, hookThread, nullptr, 0, &g_hookThreadId);
     else if (g_hookThread) PostThreadMessageW(g_hookThreadId, on ? kMsgRawOn : kMsgRawOff, 0, 0);
@@ -278,9 +450,11 @@ void mouseShutdown() {
 bool mouseMoved(float* dx, float* dy) {
     *dx = g_fdx;
     *dy = g_fdy;
-    return g_hookOn && g_rawOn;
+    // if not: the game may be turning its own camera with the mouse, and that is followed (not while the stick turns it)
+    return g_hookOn && (rawWorks() || (g_rawOn && (g_rx != 0.f || g_ry != 0.f)));
 }
 int mouseWheel() { return g_fwheel; }
+uint32_t mouseBlock() { return mouseStateFn() && g_hadFocus && !g_handBack ? kBlockMouse : 0; }
 bool padConnected() { return g_padOk; }
 bool padDown(int b) { return b >= 0 && b < P_COUNT && g_pDown[b] && !g_text.active; }
 bool padPressed(int b) { return b >= 0 && b < P_COUNT && g_pDown[b] && !g_pPrev[b] && !g_pConsumed[b] && !g_text.active; }
@@ -431,7 +605,7 @@ void textInputFrame() {
             if (cb) cb(v);
             return;
         }
-        if (vk == VK_ESCAPE) { g_text.active = false; return; }
+        if (vk == VK_ESCAPE) { g_text.active = false; consume(VK_ESCAPE); return; }  // only the box is closed
         if (vk == VK_BACK) {
             if (!g_text.value.empty()) g_text.value.pop_back();
             continue;
@@ -558,12 +732,12 @@ void tickMenu() {
     if (q.sel >= q.scroll + kRows) q.scroll = q.sel - kRows + 1;
     const int shown = std::min(kRows, count);
     float y = kY;
-    rect(kX, y, kW, 0.052f, 0x081014F0);
+    rect(kX, y, kW, kHead, 0x081014F0);
     rect(kX, y, kW, PY(3), kAccent);
-    text("IMZ MAP EDITOR", kX + PX(14), y + PY(10), 0.020f, kAccent, 0);
-    text(q.title, kX + PX(14), y + PY(36), 0.0145f, kText, 0);
-    text(util::fmt("%d / %d", count ? q.sel + 1 : 0, count), kX + kW - PX(12), y + PY(36), 0.0135f, kDim, 2);
-    y += 0.052f;
+    text("IMZ MAP EDITOR", kX + PX(14), y + 0.0075f, 0.020f, kAccent, 0);
+    text(q.title, kX + PX(14), y + 0.035f, 0.0145f, kText, 0);
+    text(util::fmt("%d / %d", count ? q.sel + 1 : 0, count), kX + kW - PX(12), y + 0.035f, 0.0135f, kDim, 2);
+    y += kHead;
     for (int i = 0; i < shown; ++i) {
         const int idx = q.scroll + i;
         const Row& r = q.rows[size_t(idx)];
@@ -582,7 +756,7 @@ void tickMenu() {
     if (count > kRows) {  // scroll bar
         const float total = kRowH * float(kRows);
         const float bh = total * float(kRows) / float(count);
-        const float by = kY + 0.052f + total * float(q.scroll) / float(count);
+        const float by = kY + kHead + total * float(q.scroll) / float(count);
         rect(kX + kW - PX(3), by, PX(3), bh, kAccent2);
     }
     if (count == 0) {

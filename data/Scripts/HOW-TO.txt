@@ -1,0 +1,74 @@
+YOUR OWN SCRIPTS FOR IMZ MAP EDITOR
+===================================
+
+A script is a text file ending in .lua in this folder (mods\IMZMapEditor\Scripts). Select something you placed, open
+Selection > Script, and pick it. Save the file while the game runs and it starts again at once. The comment on the first
+line is what the menu says about it.
+
+The smallest one, Spin:
+
+    -- Turns round and round.
+    local speed = param("Speed", 45, -720, 720)
+
+    function update(prop, dt)
+      prop:turn(0, 0, speed * dt)
+    end
+
+Metres, seconds, degrees. x = right, y = forward, z = up. dt is the time since the last frame: multiply by it, and the
+speed is the same on every PC.
+
+
+WHAT THE GAME CALLS, IF YOU WRITE IT
+  start(prop)              once, at the beginning
+  update(prop, dt)         every frame
+  touch(prop)              you, or your car, got on it or against it
+  leave(prop)              ... and off it again
+  use(prop)                you pressed E next to it
+  message(prop, text)      some script said send(text)
+  (touch, leave and use only work while the editor is closed)
+
+SETTINGS IN THE MENU (write them at the top of the file)
+  param("Speed", 45, min, max, step, "what it is")      a number; the last four can be left out
+  param("Loud", true, "what it is")                     on or off
+  choice("Goes", {"Up", "Down"}, "what it is")          one of a list; gives you the word
+
+THE PROP (or the whole structure, when several were given one script)
+  prop:pos()  prop:rot()  prop:home()                   three numbers each. home: where you put it
+  prop:set_pos(x, y, z)    prop:set_rot(pitch, roll, yaw)
+  prop:move(x, y, z)       from where it is, in the world
+  prop:turn(pitch, roll, yaw)   from how it's turned now
+  prop:offset(x, y, z)     so far from home, in its own directions
+  prop:angle(pitch, roll, yaw)  turned so far from how you put it
+  prop:pivot(x, y, z)      the point it turns around, in its own directions (a door's hinge)
+  prop:reset()             back home
+  prop:size()              width, length, height
+  prop:box()               the lowest x, y, z and the highest x, y, z, in its own directions
+  prop:distance()          to you; prop:distance(x, y, z) to there
+  prop:visible(true)  prop:solid(true)
+  prop:explode(size)       0 to 5
+  prop:light(red, green, blue, range, power)            for one frame: call it in update
+  prop:effect("fire", size)     fire, torch, flare, sparkler, sparks, electric, smoke, dust. prop:effect() stops it
+  prop:sound("horn.wav", range, volume, loop)           a file in Scripts\Sounds
+
+YOU
+  player.editing()         the editor is open (player.pos() is its camera then)
+  player.pos()   player.in_vehicle()   player.launch(x, y, z)     metres a second
+
+THE REST
+  every(2, function() ... end)     every 2 seconds        both give a number for cancel(number)
+  after(2, function() ... end)     once, in 2 seconds
+  send("text")             to every script on the map
+  notify("text")           a message on the screen
+  print(...)               a line in the log
+  time()                   seconds since it started
+  water(x, y)              how high the water is there, or nil
+  explode(x, y, z, size)
+  and Lua 5.4's own: math, string, table, pairs, ipairs, pcall, tostring...
+
+WHAT A SCRIPT CAN'T DO
+  Files, the internet and other programs are out of reach, so scripts that come with someone's map are safe to run. One
+  that has an error or never ends is stopped; the menu says the line. One that slows the game down is stopped on everything that has it;
+  it runs again once you save the file or choose Start Over.
+
+SHARING A MAP
+  Send the scripts along with the map's .xml: the map only remembers their names and settings.
